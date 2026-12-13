@@ -91,8 +91,8 @@ def test_bar_fill_tolerates_lighting_and_compression_noise():
 
 def test_prepare_for_ocr_enlarges_and_binarises():
     imgs = prepare_for_ocr(_bar(0.5))
-    assert imgs[0].shape[0] >= 70 and imgs[1].ndim == 3
-    bw = imgs[1]
+    big, bw = imgs[-2], imgs[-1]                                   # after the optional solid-text image
+    assert big.shape[0] >= 70 and bw.ndim == 3
     assert set(np.unique(bw)) <= {0, 255} and bw.mean() > 127     # dark text on light
 
 

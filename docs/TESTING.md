@@ -45,6 +45,22 @@ from the diagnostics the user exported:
 | **Sample fill colour…** | **failed**: crashed (`SelectDialog` had no `picked_pixel`). Fixed in 1.0.1, with a test |
 | Stable Range value | **failed**: OCR sometimes read the leading "2" as "4" for 5–10 s (288M as 488M), and the monitor flipped between the two. Fixed in 1.0.1 (§4) |
 
+**Version 1.0.1 on the same PC** (second diagnostics zip):
+
+| Check | Result |
+|---|---|
+| **Sample fill colour…** | pass: colour `[67, 89, 237]` (blue, green, red) saved |
+| Monitoring for about 10 minutes, 598M → 750M | pass: no flipping between values |
+| One misread (`725M` read as `25M`) | ignored, as designed; its bar image was saved |
+| Gate passed at 750M | pass: one "next area unlocked" alert; the next gate read as **3B** |
+
+The saved image (now `tests/data/real_bar_725M_of_750M.png`) is the first real picture of the bar:
+white letters with a thick black outline on a red bar. The thresholded image the app made
+from it kept the outlines, so the letters were hollow and Windows OCR read nothing from it.
+1.0.2 adds a first OCR image made from the white letter fill only (solid dark letters on white).
+A test checks that this image splits into the bar's nine letters. On Windows (CI), another test
+runs real Windows OCR on the real picture and checks that it reads `725M / 750M`.
+
 Not yet checked on that PC: hotkeys in Roblox, a stall, a menu over the bar, minimise,
 other window modes, a disconnect.
 
@@ -75,10 +91,11 @@ screenshots (last 50) and in-memory histories (fixed-length deques).
 
 ## 3. Automated test suite
 
-`python -m pytest`: **207 tests**, all passing on Linux (and on Windows in CI for each push). `ruff` reports no issues.
+`python -m pytest`: **211 tests** (one runs only on Windows: real Windows OCR on the real bar picture), all passing on Linux, and on Windows in CI for each push. `ruff` reports no issues.
 
 | File | Covers |
 |---|---|
+| `test_real_bar.py` | The real game's bar picture: the solid-text image keeps the nine letters whole; Windows OCR reads it as `725M / 750M` (Windows only) |
 | `test_rangebar.py` | Range text parsing (9 formats, 8 non-readings), display step, OCR line grouping, region expansion, bar fill (7 fill levels, noise and JPEG artefacts, colour not at the left end), extent learning |
 | `test_monitor.py` | Calibration; rate within 10%; gate and new-area alert; target alert once; stall detected and recovered; pause on stall; hidden bar; garbled/failed OCR (no reading goes backwards or ahead); the real game's digit misread (stretches, a session that starts on the misread, a real jump accepted late, a misread fixed by the second OCR image, conflict images saved); bar-fill reader (tight selection, OCR → bar handover, area change without OCR, no guessing); disconnect (one alert, no click); minimise; close; watchers (hourly cap, click inside window only, waits while the user moves the mouse, needs Roblox in front, pause); emergency stop; detection report |
 | `test_windows_engine.py` | Real `WinPlatform` code over a fake Win32 layer: 1 pixel per point, region capture coordinates, OCR monitoring, bar reader, watcher click with `SendInput` decoding, no click when another app is in front or covers the target, minimised |

@@ -431,12 +431,29 @@ def _misread_rig(rig, **kw):
                ocr_misread=("2", "4"), ocr_misread_off_s=10.0, ocr_misread_on_s=8.0, **kw)
 
 
-def test_misread_in_one_image_version_is_fixed_by_the_other(rig):
-    r = _misread_rig(rig)
+def test_colour_image_misread_does_not_reach_the_monitor(rig):
+    r = _misread_rig(rig)          # only colour images are misread; the solid-text image is tried first
     _watch(r)
-    assert r.engine.stats.get("readings_corrected") > 0
     assert r.engine.stats.get("readings_rejected") == 0
     r.stop()
+
+
+def test_misread_in_one_image_version_is_fixed_by_the_next(rig):
+    import numpy as np
+
+    from sfa_macro.platform.base import OcrResult
+    from sfa_macro.vision.rangebar import parse_range_text
+    r = rig()
+    m = _monitor(r)
+    m.reset()
+    for i in range(12):                                     # an established series, rate known
+        m._accept(2 * i, parse_range_text(f"{266 + 0.6 * i:.0f}M / 750M"))
+    m._now = 24
+    reads = iter(["473M / 750M", "273M / 750M", "273M / 750M"])
+    r.platform.ocr = lambda img: [OcrResult(next(reads), (0, 0, 100, 20))]
+    got = m.read_crop(np.zeros((40, 300, 3), np.uint8))
+    assert got.current == 273e6
+    assert r.engine.stats.get("readings_corrected") == 1
 
 
 def test_misread_in_every_image_is_held_back_and_saved_for_diagnostics(rig):

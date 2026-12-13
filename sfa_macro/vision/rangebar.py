@@ -145,10 +145,35 @@ def read_from_ocr(results: Sequence[OcrResult]) -> Optional[RangeReading]:
     return parse_range_text(" ".join(t for t, _ in lines))
 
 
+def solid_text_image(img: np.ndarray, out_h: int = 120, pad: int = 20) -> Optional[np.ndarray]:
+    """The bar's white lettering as solid black text on white, or ``None``.
+
+    The real bar (seen in a user's diagnostics) is white text with a thick
+    black outline on a red gradient. A plain threshold keeps the outline and
+    gives hollow letters, which Windows OCR misread or missed ("725M" read
+    as "25M", or nothing). Keeping only the white, unsaturated letter fill
+    gives clean solid glyphs. ``None`` when there is too little or too much
+    white for that to be text."""
+    if img.ndim != 3 or img.shape[0] < 4:
+        return None
+    mn = img.min(axis=2).astype(np.int16)
+    mx = img.max(axis=2).astype(np.int16)
+    mask = ((mn >= 170) & (mx - mn < 70)).astype(np.uint8) * 255
+    frac = float(mask.mean()) / 255.0
+    if not 0.01 <= frac <= 0.4:
+        return None
+    k = float(np.clip(out_h / img.shape[0], 1.0, 6.0))
+    if k > 1.01:
+        mask = cv2.resize(mask, None, fx=k, fy=k, interpolation=cv2.INTER_LINEAR)
+        _thr, mask = cv2.threshold(mask, 127, 255, cv2.THRESH_BINARY)
+    out = cv2.copyMakeBorder(255 - mask, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
+    return cv2.cvtColor(out, cv2.COLOR_GRAY2BGR)
+
+
 def prepare_for_ocr(img: np.ndarray, target_text_px: int = 40) -> list[np.ndarray]:
-    """Images to try, in order: the crop enlarged so text is about
-    *target_text_px* tall, then a high-contrast version (Roblox draws white
-    text with a dark outline, which OCR engines read better as dark on light)."""
+    """Images to try, in order: the white lettering as solid dark text (how
+    the real game draws it, see solid_text_image), the crop enlarged so text
+    is about *target_text_px* tall, then a thresholded high-contrast version."""
     h = img.shape[0]
     scale = float(np.clip(target_text_px * 2.0 / max(h, 1), 1.0, 6.0))
     big = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale > 1.01 else img
@@ -158,7 +183,8 @@ def prepare_for_ocr(img: np.ndarray, target_text_px: int = 40) -> list[np.ndarra
         bw = 255 - bw
     pad = cv2.copyMakeBorder(cv2.cvtColor(bw, cv2.COLOR_GRAY2BGR), 12, 12, 12, 12,
                              cv2.BORDER_CONSTANT, value=(255, 255, 255))
-    return [big, pad]
+    solid = solid_text_image(img)
+    return ([solid] if solid is not None else []) + [big, pad]
 
 
 # --------------------------------------------------------------------------- #
