@@ -6,6 +6,6 @@ it up, sends ordinary mouse input. It never reads or modifies Roblox's memory,
 files or network traffic, and it does not aim or shoot for you.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 APP_NAME = "Snipe for Animals Macro"
 APP_ID = "SnipeForAnimalsMacro"

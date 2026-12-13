@@ -35,10 +35,12 @@
 
 ## Known limitations
 
-1. **Not yet run against the real game.** Every game-facing behaviour above was checked
-   against a simulator built from guides and the player's description. The real Range bar's look
-   (font, colours, outline, position) has not been seen by the developer.
-   Calibration and **Test detection** will show whether it reads correctly; a screenshot would let it be checked.
+1. **Only briefly run against the real game.** Version 1.0.0 found Roblox, calibrated and read the real Range
+   bar (`265M / 750M`) on one 1440p PC, but Windows OCR sometimes misread its first digit (288M as 488M).
+   1.0.1 holds such readings back; it does not make OCR itself read the game's font better. The real bar
+   has not been seen by the developer: a screenshot, or the images 1.0.1 saves for diagnostics, would let
+   the image preparation be tuned. Everything else game-facing was checked only against the simulator.
+   A real jump in Range (e.g. a boost) is shown about 20 s late, because it first has to rule out a misread.
 2. **Disconnect detection relies on keywords** ("disconnected", "lost connection",
    "reconnect", "you were kicked", "error code", "idle"). Non-English Roblox
    needs your own keywords (Features → Disconnect Watch), or a captured image of the message.

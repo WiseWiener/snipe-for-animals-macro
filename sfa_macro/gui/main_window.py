@@ -977,6 +977,8 @@ class MainWindow(QMainWindow):
                 ("Disconnects seen", f(s.get("disconnects", 0))),
                 ("Bar readings: read / not read",
                  f"{ok} / {bad}" + (f"  ({ok / (ok + bad):.0%} read)" if ok + bad else "")),
+                ("Readings that did not fit (ignored as misreads)", f(s.get("readings_rejected", 0))),
+                ("Misreads fixed by a second OCR pass", f(s.get("readings_corrected", 0))),
                 ("Watcher matches / responses", f"{s.get('watcher_matches', 0)} / {s.get('watcher_actions', 0)}"),
                 ("Clicks sent", f(s.get("clicks", 0))),
                 ("Clicks held back (not focused / mouse in use)", f(s.get("skipped_inputs", 0))),

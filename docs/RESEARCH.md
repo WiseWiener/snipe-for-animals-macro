@@ -40,7 +40,7 @@ contradict each other, so nothing below rests on them alone.
 
 | Finding | Status |
 |---|---|
-| Range is shown by a **bar at the top of the screen** as *current / next gate*, e.g. `351/750` or `DINO 2.51M / 10M` | Strongly supported |
+| Range is shown by a **bar** as *current / next gate*, e.g. `351/750` or `DINO 2.51M / 10M` | **Confirmed** on a user's PC: Windows OCR read `265M / 750M` in a 2560×1417 window; the bar's area was found about a quarter of the way down, centred |
 | Range gates unlock the next biome | Confirmed (official description: "Reach new areas") |
 | Gate values: Savanna 750, Jungle 3K, Desert 15K, … | Contradicted (another guide gives an early Forest gate of 25 Range) |
 | Range is permanent: it is not lost when you walk away | Strongly supported |

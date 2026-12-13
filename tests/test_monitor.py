@@ -343,17 +343,112 @@ def test_one_misread_gate_is_not_a_new_area(rig):
     m.reset()
     _feed(m, [(0, "351/750"), (2, "352/7500"), (4, "353/750")])
     assert r.engine.stats.get("gates") == 0 and m.last.reading.gate == 750
-    _feed(m, [(6, "749/750"), (8, "751/3K")])         # a real gate: Range reached the old one
+    _feed(m, [(6, "500/750"), (8, "749/750"), (10, "751/3K")])   # a real gate: Range reached the old one
     assert r.engine.stats.get("gates") == 1 and m.last.reading.gate == 3000
 
 
-def test_a_wrong_accepted_value_is_corrected_by_two_agreeing_readings(rig):
+def test_a_wrong_accepted_value_is_corrected_once_the_right_one_holds(rig):
     r = rig()
     m = _monitor(r)
     m.reset()
     _feed(m, [(0, "351/750"), (2, "451/750")])        # plausible-looking misread 3 → 4 got in
-    _feed(m, [(4, "355/750"), (6, "357/750")])
-    assert m.last.reading.current == 357
+    _feed(m, [(4 + 2 * i, f"{355 + i}/750") for i in range(5)])
+    assert m.last.reading.current == 451              # 8 s: not yet believed
+    _feed(m, [(14 + 2 * i, f"{360 + i}/750") for i in range(6)])
+    assert m.last.reading.current == 365              # held for 20 s: corrected
+
+
+# ---- the misread seen in the real game (diagnostics from a 2560×1417 window) ----
+# Range rose about 18M a minute from 265M; OCR read the leading "2" as "4" in
+# stretches of 5–10 s, so 288M showed as 488M, 293M as 493M, and so on. The old
+# rule believed any two agreeing readings and flipped between the two values.
+REAL_RATE = 18e6 / 60          # Range per second
+
+def _real_series(t0, t1, misread_blocks):
+    out = []
+    for t in range(t0, t1, 2):
+        v = 265e6 + REAL_RATE * t
+        text = f"{v / 1e6:.0f}M / 750M"
+        if any(a <= t < b for a, b in misread_blocks):
+            text = "4" + text[1:]
+        out.append((t, text))
+    return out
+
+
+def test_real_game_digit_misread_stretches_are_not_believed(rig):
+    r = rig()
+    m = _monitor(r)
+    m.reset()
+    blocks = [(76, 88), (94, 102), (110, 118), (126, 134), (142, 152), (160, 168)]
+    shown = []
+    for t, text in _real_series(0, 200, blocks):
+        _feed(m, [(t, text)])
+        shown.append(m.last.reading.current)
+        assert m.last.reading.current <= 265e6 + REAL_RATE * t + 1e6, (t, text)   # never the 4xxM misread
+    assert all(b >= a for a, b in zip(shown, shown[1:], strict=False))
+    assert r.engine.stats.get("readings_rejected") > 0
+    assert m.rate_per_min() == pytest.approx(18e6, rel=0.1)
+
+
+def test_session_that_starts_on_a_misread_is_corrected(rig):
+    r = rig()
+    m = _monitor(r)
+    m.reset()
+    blocks = [(0, 8), (20, 26), (44, 50), (68, 74)]   # the first readings are the misread
+    for t, text in _real_series(0, 120, blocks):
+        _feed(m, [(t, text)])
+    assert m.last.reading.current == pytest.approx(265e6 + REAL_RATE * 118, abs=1e6)
+
+
+def test_a_real_jump_is_accepted_after_it_holds(rig):
+    r = rig()
+    m = _monitor(r)
+    m.reset()
+    _feed(m, [(2 * i, f"{300 + i}M / 750M") for i in range(20)])
+    _feed(m, [(40 + 2 * i, f"{600 + i}M / 750M") for i in range(5)])      # e.g. a boost: 8 s
+    assert m.last.reading.current == 319e6
+    _feed(m, [(50 + 2 * i, f"{605 + i}M / 750M") for i in range(8)])
+    assert m.last.reading.current == 612e6
+
+
+def _watch(r, n=40):
+    """Run 3 s at a time; the shown Range is never ahead of the game and never goes down."""
+    shown = []
+    for _ in range(n):
+        r.run(3)
+        cur = range_info(r).get("current")
+        if cur is not None:
+            assert cur <= r.game.range + 1e6, (cur, r.game.range)
+            shown.append(cur)
+    assert len(shown) > n // 2
+    assert all(b >= a for a, b in zip(shown, shown[1:], strict=False))
+    return shown
+
+
+def _misread_rig(rig, **kw):
+    # Range in the 200Ms rising ~18M a minute, against a 750M gate, as on the real PC.
+    return rig(gates=[("RIVER", 7.5e8), ("PEAK", 2e9)], start_range=2.65e8, per_shot=180_000.0,
+               ocr_misread=("2", "4"), ocr_misread_off_s=10.0, ocr_misread_on_s=8.0, **kw)
+
+
+def test_misread_in_one_image_version_is_fixed_by_the_other(rig):
+    r = _misread_rig(rig)
+    _watch(r)
+    assert r.engine.stats.get("readings_corrected") > 0
+    assert r.engine.stats.get("readings_rejected") == 0
+    r.stop()
+
+
+def test_misread_in_every_image_is_held_back_and_saved_for_diagnostics(rig):
+    from sfa_macro import paths
+    r = _misread_rig(rig, ocr_misread_all_images=True)
+    _watch(r)
+    assert r.engine.stats.get("readings_rejected") > 0
+    assert range_info(r)["rate_per_min"] == pytest.approx(18e6, rel=0.15)
+    saved = sorted(paths.diagnostics_dir().glob("*.json"))
+    assert 1 <= len(saved) <= 10
+    assert "did not fit" in saved[0].read_text()
+    r.stop()
 
 
 def test_covered_bar_in_bar_mode_is_not_a_new_area(rig):

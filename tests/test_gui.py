@@ -193,6 +193,26 @@ def test_select_dialogs_are_freed_after_closing(window):
     assert window.findChildren(SelectDialog) == []
 
 
+def test_sample_fill_colour_by_clicking_the_bar(window, monkeypatch):
+    """Regression: the real 1.0.0 build crashed here ('SelectDialog' had no picked_pixel)."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    from sfa_macro.gui import widgets
+
+    def fake_exec(dlg):
+        dlg.show()
+        pump(0.05)
+        c = dlg.canvas
+        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, QPoint(c.width() // 2, c.height() // 2))
+        return 1
+    monkeypatch.setattr(widgets.SelectDialog, "exec", fake_exec)
+    window.profile.range.fill_color = None
+    window.sample_fill_color()
+    assert wait_for(lambda: not window._busy and window.profile.range.fill_color is not None)
+    assert len(window.profile.range.fill_color) == 3
+    assert "Fill colour sampled" in window.banner.text.text()
+
+
 def test_switching_profile_refreshes_log_colours_and_level(window):
     import logging
     p = Profile(name="Dark")

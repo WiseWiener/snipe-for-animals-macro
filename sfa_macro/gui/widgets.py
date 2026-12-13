@@ -261,3 +261,7 @@ class SelectDialog(QDialog):
 
     def region(self) -> Optional[Region]:
         return self.canvas.region()
+
+    def picked_pixel(self) -> Optional[tuple[int, int]]:
+        """The clicked point in image pixels (``mode='point'``), or ``None``."""
+        return self.canvas.picked_pixel()

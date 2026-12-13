@@ -102,7 +102,7 @@ class SessionStats:
             }
             for key in ("readings_ok", "readings_failed", "gates", "stalls", "disconnects", "notifications",
                         "watcher_matches", "watcher_actions", "clicks", "keys", "failures", "errors",
-                        "captures", "skipped_inputs"):
+                        "captures", "skipped_inputs", "readings_rejected", "readings_corrected"):
                 snap[key] = int(c.get(key, 0))
         if len(caps) >= 2 and caps[-1] > caps[0]:
             snap["capture_fps"] = (len(caps) - 1) / (caps[-1] - caps[0])

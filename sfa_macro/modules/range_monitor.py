@@ -56,7 +56,22 @@ class RangeMonitor(FeatureModule):
         self.last_change_t: Optional[float] = None
         self.gaps: deque[float] = deque(maxlen=30)    # recent normal gaps between changes
         self.changes: deque[Sample] = deque(maxlen=2000)
-        self.candidate: Optional[Sample] = None      # a surprising reading waiting for confirmation
+        # A surprising reading that does not fit the accepted series starts a
+        # "candidate" series. It replaces the accepted one only once it has held
+        # on its own for CONFIRM_S, or clearly outnumbers it (see _candidate_wins).
+        # Real OCR can misread the same digit for several readings in a row
+        # (seen in the real game: "288M" read as "488M" in 5–10 s stretches).
+        self.candidate: Optional[Sample] = None      # latest reading of the candidate series
+        # first candidate reading since the accepted series was last seen
+        self.candidate_run_start: Optional[float] = None
+        self.candidate_run_n = 0
+        self.candidate_times: deque[float] = deque(maxlen=400)
+        self.support_times: deque[float] = deque(maxlen=400)   # readings that fitted the accepted series
+        self.conflict_saves = 0
+        self._next_conflict_save = -math.inf
+        self._last_region_frame: Optional[Frame] = None
+        self._variant_texts: list[str] = []
+        self._now: Optional[float] = None
         self.unreadable_since_change = False         # a gap that spans unreadable time is not "normal"
         self.notified_gates: set[float] = set()
         self.target_notified = False
@@ -95,18 +110,43 @@ class RangeMonitor(FeatureModule):
         """One reading from a full-resolution frame of the whole window (or ``None``)."""
         return self.read_crop(crop_region(frame, self.ctx.profile.range.region))
 
+    def _fits(self, r: RangeReading) -> bool:
+        """Does *r* continue the accepted series (or is there none yet)?"""
+        if self.last is None:
+            return True
+        t = self._now if self._now is not None else self.last.t
+        return self._consistent(self.last, r, t)
+
     def read_crop(self, crop) -> Optional[RangeReading]:
-        """One reading from an image of just the calibrated bar area."""
+        """One reading from an image of just the calibrated bar area.
+
+        OCR is tried on each prepared image in turn. The first reading that
+        fits the accepted series is used. If none fits, the first reading is
+        returned (and _accept decides whether to believe it), so a digit that
+        one image version misreads can be read correctly from the other."""
         rc = self.ctx.profile.range
         if crop is None or crop.size == 0:
             return None
         platform = self.ctx.platform
         self._last_crop = crop
+        self._variant_texts = []
         if rc.reader in ("auto", "ocr") and platform.supports_ocr:
+            first: Optional[RangeReading] = None
             for img in prepare_for_ocr(crop):
                 r = read_from_ocr(platform.ocr(img))
-                if r is not None:
+                self._variant_texts.append(r.text if r is not None else "-")
+                if r is None:
+                    continue
+                if self._fits(r):
+                    if first is not None and not self._same(first, r):
+                        self.ctx.stats.inc("readings_corrected")
+                        self.log.debug("OCR read %r from one image and %r from another; using %r.",
+                                       first.text, r.text, r.text)
                     return r
+                if first is None:
+                    first = r
+            if first is not None:
+                return first
         extent = self.bar_extent()
         if rc.reader in ("auto", "bar") and rc.fill_color and extent is not None:
             f = bar_fill_fraction(crop_extent(crop, extent), rc.fill_color, rc.fill_tolerance)
@@ -121,17 +161,23 @@ class RangeMonitor(FeatureModule):
     def _consistent(self, prev: Sample, r: RangeReading, t: float) -> bool:
         """Is *r*, read at *t*, a believable successor of the sample *prev*?
 
-        Range never goes down and gates only go up. Range also cannot leap: an
-        increase beyond half the current value plus 20 display steps (plus four
-        times the measured rate for the time elapsed) looks like a misread digit
-        or a lost decimal point. A new gate is believable only once the Range
-        has (nearly) reached the old one."""
+        Range never goes down and gates only go up. Range also cannot leap.
+        Once the rate is measured, an increase of more than four times what
+        that rate gives for the time elapsed (plus 20 display steps) looks like
+        a misread digit. Before that, the limit is half the current value plus
+        20 display steps (a lost decimal point). A misread that keeps
+        appearing still wins after a while (_candidate_wins), so a real jump,
+        such as a boost, is accepted late rather than never. A new gate is
+        believable only once the Range has (nearly) reached the old one."""
         p = prev.reading
         if r.source != p.source:
             return True
         tol = max(r.step, p.step)
         rate = self.rate_per_min()
-        limit = p.current * 1.5 + 20 * tol + (4 * rate / 60 * max(0.0, t - prev.t) if rate and rate > 0 else 0)
+        if rate and rate > 0:
+            limit = p.current + 20 * tol + 4 * rate / 60 * max(0.0, t - prev.t)
+        else:
+            limit = p.current * 1.5 + 20 * tol
         if r.current < p.current - tol or r.current > limit:
             return False
         if r.gate == p.gate:
@@ -153,7 +199,10 @@ class RangeMonitor(FeatureModule):
             self.next_sample = obs.t + rc.sample_interval_s
             self._check_window_size(obs)
             # Small text needs full resolution: capture just the bar's area.
-            reading = self.read_crop(self._capture_region(obs).image)
+            self._now = obs.t
+            frame = self._capture_region(obs)
+            self._last_region_frame = frame
+            reading = self.read_crop(frame.image)
             self.recent_ok.append(reading is not None)
             if reading is None:
                 self.ctx.stats.inc("readings_failed")
@@ -210,22 +259,42 @@ class RangeMonitor(FeatureModule):
             self._gate_passed(old, r)
             self.last = None                      # fresh scale: start the series again
             self.first = None
-            self.candidate = None
+            self._clear_candidate()
+            self.support_times.clear()
         else:
             self.pending_drops.clear()
         if self.last is not None and not self._consistent(self.last, r, t):
             if self.candidate is not None and self._consistent(self.candidate, r, t):
-                # Two readings agree with each other but not with the old value:
-                # the old value was the misread (or Range really jumped).
-                self.log.info("Range reading %s confirmed by the next reading; accepting it.", r.text)
-                self.candidate = None
-            else:
                 self.candidate = Sample(t, r)
+            else:
+                # A new candidate series (a different misread replaces the old one).
+                self._clear_candidate()
+                self.candidate = Sample(t, r)
+                self.log.info("Range reading %s does not fit %s; ignoring it unless it keeps appearing.",
+                              r.text, self.last.reading.text)
+                self._save_conflict(r)
+            self.candidate_times.append(t)
+            if self.candidate_run_start is None:
+                self.candidate_run_start, self.candidate_run_n = t, 0
+            self.candidate_run_n += 1
+            self.ctx.stats.inc("readings_rejected")
+            if not self._candidate_wins(t):
                 self.unreadable_since_change = True
-                self.log.debug("Unexpected Range reading %r (last %r); waiting for confirmation.",
-                               r.text, self.last.reading.text)
                 return
-        self.candidate = None
+            # The candidate held: the accepted series was the misread, or Range really jumped.
+            self.log.info("Range reading %s kept appearing (%d readings over %.0f s); accepting it.",
+                          r.text, self.candidate_run_n, t - self.candidate_run_start)
+            self.support_times = deque(self.candidate_times, maxlen=self.support_times.maxlen)
+            self._clear_candidate()
+            self.changes.clear()                  # the rate restarts from the corrected series
+            self.unreadable_since_change = True   # the gap to this reading is not a normal one
+            if self.first is not None and self.first.reading.current > r.current:
+                self.first = None                 # the session started on the misread
+        else:
+            self.support_times.append(t)
+            # The accepted series was seen again: a candidate must start a new
+            # uninterrupted run (its earlier readings still count for the majority).
+            self.candidate_run_start, self.candidate_run_n = None, 0
         self.last_ok_t = t
         rc = self.ctx.profile.range
         if r.source == "ocr":
@@ -264,6 +333,47 @@ class RangeMonitor(FeatureModule):
         elif self.last_change_t is None:
             self.last_change_t = t
         self._check_targets(r)
+
+    CONFIRM_S = 20.0          # a candidate must hold this long without the accepted series
+    CONFIRM_N = 3             # ...over at least this many readings
+    MAJORITY_WINDOW_S = 120.0
+    MAJORITY_MIN = 6
+    MAJORITY_RATIO = 1.5
+
+    def _clear_candidate(self) -> None:
+        self.candidate = None
+        self.candidate_run_start, self.candidate_run_n = None, 0
+        self.candidate_times.clear()
+
+    def _candidate_wins(self, t: float) -> bool:
+        """Should the candidate series replace the accepted one?
+
+        Either it held on its own (the accepted series not seen at all) for
+        CONFIRM_S over CONFIRM_N readings, or, when the two keep alternating,
+        it was read clearly more often in the last MAJORITY_WINDOW_S."""
+        if (self.candidate_run_start is not None and self.candidate_run_n >= self.CONFIRM_N
+                and t - self.candidate_run_start >= self.CONFIRM_S):
+            return True
+        since = t - self.MAJORITY_WINDOW_S
+        n_c = sum(1 for x in self.candidate_times if x >= since)
+        n_s = sum(1 for x in self.support_times if x >= since)
+        return n_c >= self.MAJORITY_MIN and n_c >= self.MAJORITY_RATIO * n_s
+
+    def _save_conflict(self, r: RangeReading) -> None:
+        """Keep the bar image of a reading that did not fit, for diagnostics
+        (at most one a minute and ten per session; local files only)."""
+        frame = self._last_region_frame
+        t = self._now if self._now is not None else 0.0
+        if frame is None or self.conflict_saves >= 10 or t < self._next_conflict_save:
+            return
+        if not self.ctx.profile.general.save_diagnostic_screenshots:
+            return
+        self._next_conflict_save = t + 60.0
+        self.conflict_saves += 1
+        reason = (f"Range reading did not fit: read {r.text!r}, accepted "
+                  f"{self.last.reading.text if self.last else None!r}; "
+                  f"OCR per image version: {self._variant_texts}")
+        self.ctx.save_diagnostic(frame, reason)
 
     def _gate_passed(self, old: RangeReading, new: RangeReading) -> None:
         self.ctx.stats.inc("gates")

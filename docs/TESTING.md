@@ -33,10 +33,20 @@ result does not show that the app works with the real game's screen.
 | Nothing written next to the exe | pass |
 | SHA-256 computed and published (`SHA256.txt`) | done |
 
-**On the user's own Windows PC (2026-12-13):** the verified exe
-(SHA-256 `F88C8D22…FD432`) was downloaded as `Snipe-for-Animals-Macro-Windows.zip`,
-extracted, and **opened** after the SmartScreen prompt. Nothing beyond the launch has been
-reported yet; the §5 checklist is still open.
+**On the user's own Windows PC (2026-12-13), version 1.0.0** (exe SHA-256 `F88C8D22…FD432`),
+from the diagnostics the user exported:
+
+| Check | Result |
+|---|---|
+| The exe opens after the SmartScreen prompt | pass |
+| Roblox found: a 2560×1417 window at (0, 23), i.e. a maximised window on a 1440p screen | pass |
+| Auto-calibration found the Range bar, and Windows OCR read it: `265M / 750M` | pass |
+| Monitoring ran about 2 minutes and Range rose about 18M a minute | pass |
+| **Sample fill colour…** | **failed**: crashed (`SelectDialog` had no `picked_pixel`). Fixed in 1.0.1, with a test |
+| Stable Range value | **failed**: OCR sometimes read the leading "2" as "4" for 5–10 s (288M as 488M), and the monitor flipped between the two. Fixed in 1.0.1 (§4) |
+
+Not yet checked on that PC: hotkeys in Roblox, a stall, a menu over the bar, minimise,
+other window modes, a disconnect.
 
 The CI machine is not a physical desktop: no GPU, a 1024×768 screen, and no Roblox. The checks
 that need the real game are in §5.
@@ -65,17 +75,17 @@ screenshots (last 50) and in-memory histories (fixed-length deques).
 
 ## 3. Automated test suite
 
-`python -m pytest`: **201 tests**, all passing on Windows (CI) and Linux. `ruff` reports no issues.
+`python -m pytest`: **207 tests**, all passing on Linux (and on Windows in CI for each push). `ruff` reports no issues.
 
 | File | Covers |
 |---|---|
 | `test_rangebar.py` | Range text parsing (9 formats, 8 non-readings), display step, OCR line grouping, region expansion, bar fill (7 fill levels, noise and JPEG artefacts, colour not at the left end), extent learning |
-| `test_monitor.py` | Calibration; rate within 10%; gate and new-area alert; target alert once; stall detected and recovered; pause on stall; hidden bar; garbled/failed OCR (no reading goes backwards or ahead); bar-fill reader (tight selection, OCR → bar handover, area change without OCR, no guessing); disconnect (one alert, no click); minimise; close; watchers (hourly cap, click inside window only, waits while the user moves the mouse, needs Roblox in front, pause); emergency stop; detection report |
+| `test_monitor.py` | Calibration; rate within 10%; gate and new-area alert; target alert once; stall detected and recovered; pause on stall; hidden bar; garbled/failed OCR (no reading goes backwards or ahead); the real game's digit misread (stretches, a session that starts on the misread, a real jump accepted late, a misread fixed by the second OCR image, conflict images saved); bar-fill reader (tight selection, OCR → bar handover, area change without OCR, no guessing); disconnect (one alert, no click); minimise; close; watchers (hourly cap, click inside window only, waits while the user moves the mouse, needs Roblox in front, pause); emergency stop; detection report |
 | `test_windows_engine.py` | Real `WinPlatform` code over a fake Win32 layer: 1 pixel per point, region capture coordinates, OCR monitoring, bar reader, watcher click with `SendInput` decoding, no click when another app is in front or covers the target, minimised |
 | `test_windows_platform.py` | Win32 structures, absolute coordinate mapping (multi-monitor, negative origins), window discovery (Explorer folder named "Roblox" ignored), elevation detection, PrintWindow fallback, hotkey parsing and registration (all-or-nothing), bare F12 refused |
 | `test_safety.py` | Rate limits, refusal outside the window or when not focused, user override, halt, key release on interruption, release from another thread |
 | `test_config.py` | Round-trip, clamping, invalid types, list fields, unsafe file names (incl. `C:x.png`, streams, `CON`), CRUD, corrupt profile backup, import hardening (traversal, Windows paths, fake/oversized PNGs, bad JSON, zip bombs, file count), atomic writes |
-| `test_gui.py` | Offscreen real window: pages, calibrate/start/emergency stop, theme, profile actions incl. a refused import, identical hotkeys, hotkey press → emergency stop, diagnostics zip contents, Windows-backend window |
+| `test_gui.py` | Offscreen real window: pages, calibrate/start/emergency stop, fill-colour sampling by clicking, theme, profile actions incl. a refused import, identical hotkeys, hotkey press → emergency stop, diagnostics zip contents, Windows-backend window |
 | `test_app.py` | The self-test passes; the smoke test passes and uses its own data folder |
 
 The simulator renders the game scene, Range bar, dummy, pop-up, disconnect dialog
@@ -100,8 +110,8 @@ finding below was fixed and has a regression test.
 **Found by the independent review:**
 1. One wildly wrong OCR reading (e.g. a lost decimal point, `2.51M` read as `251M`)
    was accepted, then locked the monitor on it. It also fired a false "gate reached" alert and
-   blocked the real one. Now a reading that does not follow from the last
-   value is only believed once the next reading follows from it.
+   blocked the real one. A reading that does not follow from the last value is now
+   held back (in 1.0.1 the rule was made stricter; see below).
 2. One misread gate number (`352/7500`) gave a false "New area unlocked". A new gate
    is now believed only once the Range has reached the old one.
 3. In bar-fill mode, a covered bar read as 0%. That could look like a new area, and
@@ -120,6 +130,22 @@ finding below was fixed and has a regression test.
 7. Disconnect keywords also matched chat text ("brb reconnecting"). Only the middle of
    the window, where Roblox shows its dialog, is read now.
 8. The simulator claimed its hotkeys were global. It now says they are window-only.
+
+**Found in real use (1.0.0 on the user's PC), fixed in 1.0.1:**
+1. **Sample fill colour…** crashed: the dialog did not offer the clicked point. There is now a
+   test that clicks the bar in the real dialog.
+2. **The Range value flipped between two numbers.** Windows OCR read the leading "2" of
+   `288M / 750M` as "4" for 5–10 s at a time. Two agreeing misreads were enough to be believed,
+   so the value jumped between ~290M and ~490M. Now:
+   - a reading that does not fit is OCR'd again from the black-and-white image, and the version that fits is used;
+   - once the rate is measured, an increase must match it (four times the rate plus 20 display steps),
+     not just stay under 1.5× the last value;
+   - a value that does not fit replaces the accepted one only after it has been read on its own for 20 s
+     (3+ readings), or read at least 1.5× as often in the last 2 minutes (at least 6 times), so a
+     real jump (a boost) is accepted about 20 s late instead of never;
+   - the bar image of a reading that did not fit is saved (at most one a minute, ten a session) with what
+     each OCR image version read, so **Export diagnostics…** shows what the OCR saw;
+   - Statistics shows how many readings were ignored and how many the second OCR pass fixed.
 
 ## 5. Manual checklist for the real game (needs you)
 

@@ -65,6 +65,14 @@ class SimOptions:
     ocr_available: bool = True
     ocr_garble: float = 0.0                    # probability a reading is garbled
     ocr_fail: float = 0.0                      # probability nothing is read
+    # A persistent digit misread like the one seen in the real game ("288M"
+    # read as "488M" for 5–10 s at a time): in each *off + on* seconds, after
+    # *off* seconds of correct readings, the first digit of the current Range
+    # is read as ``misread[1]`` for *on* seconds when it is ``misread[0]``.
+    ocr_misread: Optional[tuple] = None        # e.g. ("2", "4")
+    ocr_misread_on_s: float = 8.0
+    ocr_misread_off_s: float = 8.0
+    ocr_misread_all_images: bool = False       # False: only the colour image is misread, not the black-and-white one
     noise: int = 0
     seed: int = 7
 
@@ -464,8 +472,24 @@ class SimPlatform(Platform):
                 continue
             if self._rng.random() < self.game.o.ocr_garble:
                 text = _garble(text, self._rng)
+            text = self._misread(text, image)
             out.append(OcrResult(text, (int((x - rx) * kx), int((y - ry) * ky), int(w * kx), int(h * ky))))
         return out
+
+    def _misread(self, text: str, image) -> str:
+        o = self.game.o
+        if not o.ocr_misread or text != self.game.bar_text():
+            return text
+        period = o.ocr_misread_on_s + o.ocr_misread_off_s
+        if period <= 0 or (self.clock.now() - self.game.t0) % period < o.ocr_misread_off_s:
+            return text
+        if not o.ocr_misread_all_images and image.ndim == 3 and bool(np.all((image == 0) | (image == 255))):
+            return text                       # the black-and-white image is read correctly
+        area, _, rest = text.partition(" ")
+        src, dst = o.ocr_misread
+        if rest.startswith(src):
+            return f"{area} {dst}{rest[len(src):]}"
+        return text
 
     def notify(self, title, message):
         self.notifications.append((title, message))

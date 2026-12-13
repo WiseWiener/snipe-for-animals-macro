@@ -1,6 +1,6 @@
 [project]
 name = "snipe-for-animals-macro"
-version = "1.0.0"
+version = "1.0.1"
 description = "Screen-observing training monitor and helper for the Roblox game Snipe For Animals (Windows)"
 requires-python = ">=3.10"
 readme = "README.md"
