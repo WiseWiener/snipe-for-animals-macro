@@ -380,7 +380,8 @@ class MainWindow(QMainWindow):
 
         buttons = (("Stop training", lambda g: setattr(g.o, "stop_training_at", rel(g))),
                    ("Resume training", lambda g: (setattr(g.o, "resume_training_at", rel(g)),
-                                                  setattr(g.o, "stop_training_at", None), setattr(g, "training", True))),
+                                                  setattr(g.o, "stop_training_at", None),
+                                                  setattr(g, "training", True))),
                    ("Disconnect (idle kick)", lambda g: setattr(g.o, "disconnect_at", rel(g))),
                    ("Reconnect", lambda g: (setattr(g.o, "reconnect_at", rel(g)), setattr(g.o, "disconnect_at", None),
                                             setattr(g, "disconnected", False))),
@@ -911,6 +912,10 @@ class MainWindow(QMainWindow):
         if cur is not None and r.get("source") == "ocr":
             self.range_big.setText(f"{format_range(cur)}  /  {format_range(gate)}")
             self.range_area.setText(f"Range toward {r.get('area') or 'the next area'}")
+        elif cur is not None and gate and gate > 1:
+            self.range_big.setText(f"≈ {format_range(cur)}  /  {format_range(gate)}")
+            self.range_area.setText(f"Estimated from the bar fill toward {r.get('area') or 'the next area'} "
+                                    "(text not readable right now)")
         elif cur is not None:
             self.range_big.setText(f"{r.get('fraction', 0):.1%}")
             self.range_area.setText("Bar fill (text not readable, so no numbers)")
@@ -920,14 +925,18 @@ class MainWindow(QMainWindow):
         quiet = r.get("quiet_s")
         detail = []
         if quiet is not None:
-            detail.append(f"last change {fmt_duration(quiet)} ago (alert after {fmt_duration(r.get('stall_threshold_s'))})")
+            detail.append(f"last change {fmt_duration(quiet)} ago "
+                          f"(alert after {fmt_duration(r.get('stall_threshold_s'))})")
         if r.get("text"):
             detail.append(f"read “{r['text']}”")
         if detail:
             self.range_detail.setText(" · ".join(detail))
         rate, eta, gain = r.get("rate_per_min"), r.get("eta_s"), r.get("gained")
         self.stat["gain"].set(format_range(gain) if gain is not None else "—")
-        self.stat["rate"].set(format_range(rate) if rate is not None else "measuring…" if cur is not None else "—")
+        fpm = r.get("fraction_per_min")
+        self.stat["rate"].set(format_range(rate) if rate is not None else
+                              f"{fpm:.1%} of bar" if fpm is not None else
+                              "measuring…" if cur is not None else "—")
         self.stat["eta"].set(("≈ " + fmt_duration(eta)) if eta is not None else "—")
         conf = r.get("read_success")
         self.stat["confidence"].set("—" if conf is None else f"{conf:.0%}")
@@ -965,7 +974,8 @@ class MainWindow(QMainWindow):
                 ("Gates reached", f(s.get("gates", 0))),
                 ("Times Range stopped increasing", f(s.get("stalls", 0))),
                 ("Disconnects seen", f(s.get("disconnects", 0))),
-                ("Bar readings: read / not read", f"{ok} / {bad}" + (f"  ({ok / (ok + bad):.0%} read)" if ok + bad else "")),
+                ("Bar readings: read / not read",
+                 f"{ok} / {bad}" + (f"  ({ok / (ok + bad):.0%} read)" if ok + bad else "")),
                 ("Watcher matches / responses", f"{s.get('watcher_matches', 0)} / {s.get('watcher_actions', 0)}"),
                 ("Clicks sent", f(s.get("clicks", 0))),
                 ("Clicks held back (not focused / mouse in use)", f(s.get("skipped_inputs", 0))),
@@ -1489,7 +1499,8 @@ class MainWindow(QMainWindow):
             t0 = time.perf_counter()
             for _ in range(10):
                 f = self.platform.capture(win)
-            lines.append(f"Full-window capture: {f.width}×{f.height} px, {(time.perf_counter() - t0) * 100:.1f} ms each")
+            each_ms = (time.perf_counter() - t0) * 100       # 10 captures: s / 10 * 1000
+            lines.append(f"Full-window capture: {f.width}×{f.height} px, {each_ms:.1f} ms each")
             lines.append(f"Text recognition available: {self.platform.supports_ocr}")
             if self.platform.supports_ocr:
                 t0 = time.perf_counter()

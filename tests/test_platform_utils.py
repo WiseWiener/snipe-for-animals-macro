@@ -1,62 +1,12 @@
 """Pure helpers from the platform layer (testable on any OS)."""
-import importlib.util
-import sys
 import threading
 import time
-import types
-from pathlib import Path
 
 import numpy as np
 import pytest
 
 from sfa_macro.clock import RealClock, VirtualClock
 from sfa_macro.platform.base import Frame, WindowInfo, parse_hotkey
-
-
-def _load_macos_module_with_stub():
-    """Import platform/macos.py with a stub Quartz so its pure helpers can be tested."""
-    stub = types.ModuleType("Quartz")
-    for name in ("CGWindowListCopyWindowInfo", "kCGNullWindowID", "kCGWindowListExcludeDesktopElements",
-                 "kCGWindowListOptionOnScreenOnly"):
-        setattr(stub, name, 0)
-    sys.modules.setdefault("Quartz", stub)
-    path = Path(__file__).resolve().parents[1] / "sfa_macro" / "platform" / "macos.py"
-    spec = importlib.util.spec_from_file_location("sfa_macro.platform._macos_under_test", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-@pytest.fixture(scope="module")
-def macos():
-    mod = _load_macos_module_with_stub()
-    yield mod
-    if isinstance(sys.modules.get("Quartz"), types.ModuleType) and not hasattr(sys.modules["Quartz"], "CGEventPost"):
-        del sys.modules["Quartz"]
-
-
-@pytest.mark.parametrize("info,layout", [
-    ((2 << 12) | 2, "BGRA"),     # little-endian, premultiplied first (typical macOS capture)
-    ((2 << 12) | 1, "ABGR"),     # little-endian, premultiplied last
-    (2, "ARGB"),                 # big-endian, alpha first
-    (1, "RGBA"),                 # big-endian, alpha last
-])
-def test_packed_rows_to_bgr_all_layouts_with_row_padding(macos, info, layout):
-    h, w, pad = 3, 5, 12
-    rng = np.random.default_rng(0)
-    bgr = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
-    chan = {"B": bgr[..., 0], "G": bgr[..., 1], "R": bgr[..., 2], "A": np.full((h, w), 255, np.uint8)}
-    px = np.stack([chan[c] for c in layout], axis=2)
-    rows = np.zeros((h, w * 4 + pad), np.uint8)
-    rows[:, : w * 4] = px.reshape(h, w * 4)
-    out = macos.packed_rows_to_bgr(rows.tobytes(), w, h, w * 4 + pad, info)
-    assert out.shape == (h, w, 3)
-    assert np.array_equal(out, bgr)
-
-
-def test_short_buffer_rejected(macos):
-    with pytest.raises(macos.PlatformError):
-        macos.packed_rows_to_bgr(b"\0" * 10, 5, 5, 20, 0)
 
 
 def test_parse_hotkey():

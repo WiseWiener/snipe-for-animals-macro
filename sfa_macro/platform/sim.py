@@ -196,7 +196,7 @@ class SimGame:
         cv2.rectangle(img, (int(w * 0.45), int(h * 0.62)), (int(w * 0.55), int(h * 0.7)), (40, 70, 120), -1)
         cv2.ellipse(img, (int(w * 0.5), int(h * 0.72)), (int(110 * s), int(26 * s)), 0, 0, 360,
                     (235, 235, 235), max(1, int(2 * s)))
-        for i in range(40):     # trees / scenery
+        for _i in range(40):     # trees / scenery
             x0 = int(rng.integers(0, w))
             cv2.circle(img, (x0, ground - int(rng.integers(10, 60) * s)), int(rng.integers(12, 34) * s),
                        (40, int(rng.integers(90, 150)), 50), -1)

@@ -8,10 +8,8 @@ QtWidgets = pytest.importorskip("PySide6.QtWidgets")
 
 from PySide6.QtCore import QEventLoop, QTimer  # noqa: E402
 
-from sfa_macro import calibration as cal  # noqa: E402
 from sfa_macro.config import AppSettings, Profile, ProfileStore  # noqa: E402
 from sfa_macro.core.events import EventBus  # noqa: E402
-from sfa_macro.core.state import EngineStatus  # noqa: E402
 from sfa_macro.platform import create_platform  # noqa: E402
 
 
@@ -44,81 +42,119 @@ def window(qapp, isolated_home):
     w.close()
 
 
-def test_all_pages_build_and_switch(window):
-    for i in range(window.nav.count()):
-        window.nav.setCurrentRow(i)
+def wait_for(cond, timeout=10.0):
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
         pump(0.05)
+        if cond():
+            return True
+    return cond()
+
+
+def test_all_pages_build_and_switch(window):
+    from sfa_macro.gui.main_window import PAGES
+    for i, title in enumerate(PAGES):
+        window.go_to(title)
+        pump(0.02)
         assert window.pages.currentIndex() == i
-    assert window.start_btn.isEnabled() and not window.stop_btn.isEnabled()
+    assert window.profile.general.theme == "dark"            # dark by default
 
 
-def test_start_pause_resume_stop_and_stats(window):
-    mc = cal.auto_calibrate_meter(window.platform, window.clock, window.profile, window.library)
-    window._apply_meter_calibration(mc)
+def test_calibrate_start_and_emergency_stop(window):
+    window.auto_calibrate_range()
+    assert wait_for(lambda: not window._busy and window.profile.range.region is not None)
     window.start_macro()
-    pump(9)
-    game = window.platform.game
-    assert len(game.throws) >= 1
-    assert window.stat["throws"].value.text() not in ("—", "0")
-    assert "Throw #1" in window.logview.toPlainText()
-    window.toggle_pause()
-    pump(0.4)
-    assert window.engine.status == EngineStatus.PAUSED and window.pause_btn.text() == "Resume"
-    window.toggle_pause()
-    pump(0.4)
-    assert window.engine.status in (EngineStatus.RUNNING, EngineStatus.WAITING)
-    window.engine.emergency_stop()
-    pump(0.8)
-    assert not window.engine.is_alive()
-    assert window.start_btn.isEnabled()
-
-
-def test_widget_edits_update_and_persist_profile(window):
-    from PySide6.QtWidgets import QDoubleSpinBox
-    spins = [w for w, p in window.binder.items if p == "throw.min_interval_s"]
-    assert spins and isinstance(spins[0], QDoubleSpinBox)
-    spins[0].setValue(2.5)
-    assert window.profile.throw.min_interval_s == 2.5
-    pump(0.6)                                   # debounced save
-    assert window.store.load("Default").throw.min_interval_s == 2.5
-    window.activity_radios["train"].setChecked(True)
-    assert window.profile.general.activity == "train"
+    assert wait_for(lambda: window.engine.stats.get("readings_ok") >= 2, 15)
+    pump(1.2)
+    assert window.range_big.text().replace(" ", "").endswith("/750")
+    assert window.engine.platform.input_log == []                      # monitoring sends no input
+    window.emergency_stop()
+    assert wait_for(lambda: not window.engine.is_alive(), 3)
+    window._refresh_slow()
+    assert "Emergency stopped" in window.dash_status.text()
 
 
 def test_theme_switch(window):
-    from PySide6.QtWidgets import QComboBox
-    combo = [w for w, p in window.binder.items if p == "general.theme"][0]
-    assert isinstance(combo, QComboBox)
-    combo.setCurrentIndex(combo.findData("dark"))
-    assert window.colors.bg == "#16181d"
-    combo.setCurrentIndex(combo.findData("light"))
-    assert window.colors.bg == "#f4f5f7"
+    window.profile.general.theme = "light"
+    window._on_profile_changed("general.theme")
+    light = window.colors.bg
+    window.profile.general.theme = "dark"
+    window._on_profile_changed("general.theme")
+    assert window.colors.bg != light
 
 
-def test_profile_switch_keeps_separate_settings(window):
-    window.store.save(Profile(name="Second"))
-    window.profile.throw.min_interval_s = 7.0
-    window._save_profile()
-    window.switch_profile("Second")
-    assert window.profile.name == "Second"
-    assert window.profile.throw.min_interval_s == Profile().throw.min_interval_s
-    window.switch_profile("Default")
-    assert window.profile.throw.min_interval_s == 7.0
-
-
-def test_hotkey_conversion(monkeypatch):
+def test_profile_actions(window, monkeypatch, tmp_path):
     from sfa_macro.gui import main_window as mw
+    names = iter(["Alt", "Alt copy", "Alt renamed"])
+    monkeypatch.setattr(mw.QInputDialog, "getText", lambda *a, **k: (next(names), True))
+    monkeypatch.setattr(mw.QMessageBox, "question", lambda *a, **k: mw.QMessageBox.Yes)
+    window.new_profile()
+    assert window.profile.name == "Alt"
+    window.duplicate_profile()
+    assert set(window.store.list()) == {"Default", "Alt", "Alt copy"}
+    window.rename_profile()
+    assert window.profile.name == "Alt renamed" and "Alt" not in window.store.list()
+    window.profile.range.stall_after_s = 333
+    window.restore_defaults()
+    assert window.profile.range.stall_after_s == mw.Profile().range.stall_after_s
+    # Export, then a refused import shows why.
+    out = tmp_path / "exp.zip"
+    monkeypatch.setattr(mw.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out), ""))
+    window.export_profile()
+    assert out.exists()
+    bad = tmp_path / "bad.zip"
+    import zipfile
+    with zipfile.ZipFile(bad, "w") as z:
+        z.writestr("profile.json", "{}")
+        z.writestr("../evil.txt", "x")
+    shown = []
+    monkeypatch.setattr(mw.QFileDialog, "getOpenFileName", lambda *a, **k: (str(bad), ""))
+    monkeypatch.setattr(mw.QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    window.import_profile()
+    assert shown and "unsafe" in shown[0]
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_identical_hotkeys_keep_emergency_stop(window):
+    window.profile.safety.pause_hotkey = window.profile.safety.emergency_hotkey
+    window._install_hotkeys()
+    assert list(window.hotkeys.bindings.values()) == [window.engine.emergency_stop]
+    assert "same as the emergency stop" in window.banner.text.text()
+
+
+def test_hotkey_press_triggers_emergency_stop(window):
+    window.auto_calibrate_range()
+    assert wait_for(lambda: not window._busy)
+    window.start_macro()
+    assert wait_for(lambda: window.engine.is_alive())
+    window.hotkeys.press(window.profile.safety.emergency_hotkey)
+    assert wait_for(lambda: not window.engine.is_alive(), 3)
+    assert window.engine.last_reason == "EMERGENCY STOP"
+
+
+def test_hotkey_text():
     from sfa_macro.gui.main_window import pretty_hotkey, qt_hotkey
-    monkeypatch.setattr(mw, "IS_MAC", True)
-    assert pretty_hotkey("ctrl+option+x") == "⌃⌥X"
-    monkeypatch.setattr(mw, "IS_MAC", False)
-    assert pretty_hotkey("ctrl+option+x") == "Ctrl+Alt+X"
-    seq = qt_hotkey("ctrl+option+x").toString()
-    assert seq in ("Meta+Alt+X", "Ctrl+Alt+X")
+    assert pretty_hotkey("ctrl+alt+x") == "Ctrl+Alt+X"
+    assert qt_hotkey("ctrl+alt+x").toString() == "Ctrl+Alt+X"
     assert qt_hotkey("nonsense") is None
 
 
-# ------------------------------------------------------------- audit regressions
+def test_diagnostics_zip_holds_only_local_logs(window, tmp_path):
+    import zipfile
+
+    from sfa_macro import paths
+    from sfa_macro.gui.main_window import export_diagnostics_zip
+    (paths.diagnostics_dir() / "x.png").write_bytes(b"png")
+    (paths.diagnostics_dir() / "secret.txt").write_text("no")
+    window._save_profile()
+    out = export_diagnostics_zip(tmp_path / "diag", window.store.profile_dir("Default") / "profile.json")
+    names = zipfile.ZipFile(out).namelist()
+    assert out.suffix == ".zip" and "profile.json" in names and "diagnostics/x.png" in names
+    assert "diagnostics/secret.txt" not in names
+    assert all(n.startswith(("logs/", "diagnostics/")) or n in ("profile.json", "about.txt") for n in names)
+
+
 def test_double_click_current_profile_does_not_create_one(window):
     lst = window.profile_list
     window._refresh_profiles_list()
@@ -157,13 +193,6 @@ def test_select_dialogs_are_freed_after_closing(window):
     assert window.findChildren(SelectDialog) == []
 
 
-def test_identical_hotkeys_keep_emergency_stop(window):
-    window.profile.safety.pause_hotkey = window.profile.safety.emergency_hotkey
-    window._install_hotkeys()
-    assert list(window.hotkeys.bindings.values()) == [window.engine.emergency_stop]
-    assert "same as the emergency-stop" in window.banner.text.text()
-
-
 def test_switching_profile_refreshes_log_colours_and_level(window):
     import logging
     p = Profile(name="Dark")
@@ -173,13 +202,6 @@ def test_switching_profile_refreshes_log_colours_and_level(window):
     window.switch_profile("Dark")
     assert window.logview.colors is window.colors
     assert logging.getLogger("sfa_macro").level == logging.DEBUG
-
-
-@pytest.mark.parametrize("key", ["equal", "minus", "delete", "esc", "f5", "space", "x"])
-def test_qt_hotkeys_are_never_empty(qapp, key):
-    from sfa_macro.gui.main_window import qt_hotkey
-    seq = qt_hotkey(f"ctrl+option+{key}")
-    assert seq is not None and not seq.isEmpty() and not seq.toString().endswith("+")
 
 
 def test_game_window_names_field_edits_list(qapp, tmp_path):
@@ -204,7 +226,14 @@ def test_game_window_names_field_edits_list(qapp, tmp_path):
     assert w.text() == "Roblox, MyLauncher"
 
 
-def test_main_window_in_windows_mode(qapp, isolated_home, monkeypatch):
+@pytest.mark.parametrize("key", ["equal", "minus", "delete", "esc", "f5", "space", "x"])
+def test_qt_hotkeys_are_never_empty(qapp, key):
+    from sfa_macro.gui.main_window import qt_hotkey
+    seq = qt_hotkey(f"ctrl+alt+{key}")
+    assert seq is not None and not seq.isEmpty() and not seq.toString().endswith("+")
+
+
+def test_main_window_on_windows_backend(qapp, isolated_home):
     """The whole window on the Windows backend (fake Win32 layer over the simulator)."""
     import sys
     sys.path.insert(0, os.path.dirname(__file__))
@@ -215,10 +244,6 @@ def test_main_window_in_windows_mode(qapp, isolated_home, monkeypatch):
     from sfa_macro.gui import main_window as mw
     from sfa_macro.platform.sim import SimGame, SimOptions
     from sfa_macro.platform.windows import WinPlatform
-    monkeypatch.setattr(mw, "IS_WIN", True)
-    monkeypatch.setattr(mw, "IS_MAC", False)
-    assert mw.pretty_hotkey("ctrl+option+x") == "Ctrl+Alt+X"
-    assert mw.pretty_hotkey("cmd+shift+f8") == "Shift+Win+F8"
     bus = EventBus()
     store = ProfileStore()
     store.save(Profile(name="Default"))
@@ -230,19 +255,13 @@ def test_main_window_in_windows_mode(qapp, isolated_home, monkeypatch):
     try:
         w.show()
         pump(0.2)
-        w._refresh_permissions()
-        labels = " ".join(lbl.text() for lbl, *_ in w.perm_labels.values())
-        assert "Input to Roblox" in labels and "OK" in labels and "Not granted" not in labels
-        texts = [b.text() for b in w.findChildren(QtWidgets.QPushButton)]
-        assert "Open System Settings" not in texts and "Request access" not in texts
-        assert "Safety → Hotkeys" in w.hotkey_status.text()          # fallback message (no global hotkeys)
         w._refresh_slow()
-        assert "Roblox window found" in w.ready_label.text()
-        assert "Input allowed" in w.ready_label.text()
-        plat.notify("t", "m")                                        # no tray offscreen: must not fail
+        html = w.dash_status.text()
+        assert "found (1280×720" in html and "not available" in html          # no OCR in this fake
+        assert "window only" in w.estop_label.text()                          # hotkeys failed: says so
+        plat.notify("t", "m")                                                 # no tray offscreen: no error
     finally:
         w.close()
-    assert plat._notify_handler is None or w._tray is None
 
 
 class _NoHotkeys:

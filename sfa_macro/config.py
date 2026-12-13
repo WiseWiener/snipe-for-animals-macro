@@ -48,9 +48,17 @@ def _bare_filename(**kw) -> Any:
     return {"filename": True, **kw}
 
 
+_WIN_RESERVED = re.compile(r"^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$", re.IGNORECASE)
+
+
 def is_bare_filename(name: str) -> bool:
-    return bool(name) and name not in (".", "..") and "/" not in name and "\\" not in name \
-        and Path(name).name == name
+    """A plain file name that stays inside its folder on Windows too: no
+    separators, no drive ("C:x.png" is drive-relative), no alternate data
+    stream, no reserved device name, no trailing dot or space."""
+    return (bool(name) and len(name) <= 120 and name not in (".", "..")
+            and not any(c in name for c in '/\\:*?"<>|') and not any(ord(c) < 32 for c in name)
+            and not name.endswith((".", " ")) and not _WIN_RESERVED.match(name)
+            and Path(name).name == name)
 
 
 # --------------------------------------------------------------------------- #
@@ -162,6 +170,10 @@ class RangeConfig:
     fill_color: Optional[list] = field(default=None,                   # [B, G, R]
                                        metadata=_items(int, (0, 255), (0, 255), (0, 255)))
     fill_tolerance: float = field(default=45.0, metadata=_rng(5.0, 255.0))
+    # Where the bar itself lies inside the region, [x0, x1] as fractions of the
+    # region width. [0, 1] after a tight manual selection; otherwise learned
+    # while OCR reads the bar. The fill reader needs it.
+    bar_extent: Optional[list] = field(default=None, metadata=_items(float, (0.0, 1.0), (0.0, 1.0)))
     stall_after_s: float = field(default=90.0, metadata=_rng(10.0, 3600.0))
     # A stall needs this many times the longest normal gap between Range changes.
     stall_gap_factor: float = field(default=3.0, metadata=_rng(1.0, 20.0))
@@ -326,6 +338,9 @@ def validate_profile(p: Profile) -> list[str]:
         warnings.append("The Training Monitor is on but the Range bar has not been calibrated.")
     if rc.enabled and rc.reader == "bar" and not rc.fill_color:
         warnings.append("Range reader is 'bar fill' but no fill colour was sampled.")
+    if rc.enabled and rc.reader == "bar" and rc.fill_color and not rc.bar_extent:
+        warnings.append("Range reader is 'bar fill': select the region tightly around the bar "
+                        "(Calibration → Select region) so the reader knows where the bar ends.")
     for r in p.watchers.rules:
         if r.enabled and not r.template.is_set():
             warnings.append(f"Watcher rule '{r.name}' has no captured image and will be skipped.")
@@ -350,8 +365,13 @@ def _check_png(data: bytes, name: str) -> None:
     """Refuse anything that is not a decodable PNG of reasonable size."""
     import cv2
     import numpy as np
-    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+    if not data.startswith(b"\x89PNG\r\n\x1a\n") or data[12:16] != b"IHDR" or len(data) < 33:
         raise ValueError(f"{name} is not a PNG image")
+    # Check the declared size before decoding, so a tiny file that claims to be
+    # enormous cannot make the decoder allocate gigabytes.
+    w, h = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    if not (0 < w <= IMPORT_MAX_IMAGE_SIDE and 0 < h <= IMPORT_MAX_IMAGE_SIDE):
+        raise ValueError(f"{name} is too large ({w}x{h})")
     img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
     if img is None:
         raise ValueError(f"{name} could not be decoded")

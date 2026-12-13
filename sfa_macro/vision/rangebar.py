@@ -62,6 +62,8 @@ def _fix_digits(text: str) -> str:
             ch = "0"
         elif ch in "lI|" and prev.isdigit() and nxt.isdigit():
             ch = "1"
+        elif ch in "lI" and prev.isdigit() and (nxt == "/" or not nxt):   # "35l/750" → "351/750"
+            ch = "1"
         out.append(ch)
     return "".join(out)
 
@@ -162,34 +164,78 @@ def prepare_for_ocr(img: np.ndarray, target_text_px: int = 40) -> list[np.ndarra
 # --------------------------------------------------------------------------- #
 # Bar-fill reader
 # --------------------------------------------------------------------------- #
-def bar_fill_fraction(img: np.ndarray, fill_bgr: Sequence[int], tolerance: float,
-                      max_gap_frac: float = 0.06) -> Optional[float]:
-    """Fraction of the bar (the whole crop) covered by the fill, from the left.
+def fill_span(img: np.ndarray, fill_bgr: Sequence[int], tolerance: float,
+              max_gap_frac: float = 0.06) -> Optional[tuple[int, int]]:
+    """First and last column (inclusive) of the run of fill colour that starts
+    the bar, or ``None`` when no column matches.
 
-    A column counts as filled when at least a quarter of its pixels are within
-    *tolerance* of the fill colour (the bar's text covers the middle rows).
-    Gaps up to *max_gap_frac* of the width (letters drawn over the fill) are
-    bridged. Returns ``None`` when the left end is not filled at all and the
-    crop does not look like a bar (nothing matching anywhere).
+    Only the bar's own rows count (the rows where the fill colour appears; the
+    crop may include background above and below). A column is filled when at
+    least a tenth of those rows match, because the bar's text covers its middle
+    rows. Gaps up to *max_gap_frac* of the width (letters drawn over the fill)
+    are bridged. The run starts at the first matching column.
     """
     if img is None or img.size == 0:
         return None
     diff = img.astype(np.int16) - np.asarray(fill_bgr, np.int16).reshape(1, 1, 3)
     dist = np.sqrt((diff.astype(np.float32) ** 2).sum(axis=2))
-    match = (dist <= tolerance).mean(axis=0) >= 0.25
-    w = match.shape[0]
-    if not match.any():
-        return 0.0
-    max_gap = max(1, int(round(w * max_gap_frac)))
+    px = dist <= tolerance
+    rows = px.sum(axis=1)
+    if rows.max(initial=0) == 0:
+        return None
+    band = rows >= max(2, 0.3 * rows.max())
+    need = max(1, int(np.ceil(0.1 * int(band.sum()))))
+    match = px[band].sum(axis=0) >= need
     idx = np.flatnonzero(match)
-    if idx[0] > max_gap:          # the fill always starts at the left end
-        return 0.0
-    end = idx[0]
+    if idx.size == 0:
+        return None
+    max_gap = max(1, int(round(match.shape[0] * max_gap_frac)))
+    start = end = int(idx[0])
     for i in idx[1:]:
         if i - end - 1 > max_gap:
             break
-        end = i
-    return float(min(1.0, (end + 1) / w))
+        end = int(i)
+    return start, end
+
+
+def bar_fill_fraction(img: np.ndarray, fill_bgr: Sequence[int], tolerance: float,
+                      max_gap_frac: float = 0.06) -> Optional[float]:
+    """Fraction of the bar covered by the fill, where *img* is exactly the bar
+    (its left end at column 0 and its right end at the last column).
+
+    Returns 0.0 when nothing is filled at the left end, ``None`` for an empty image.
+    """
+    if img is None or img.size == 0:
+        return None
+    w = img.shape[1]
+    span = fill_span(img, fill_bgr, tolerance, max_gap_frac)
+    if span is None or span[0] > max(1, int(round(w * max_gap_frac))):   # fill always starts at the left
+        return 0.0
+    return float(min(1.0, (span[1] + 1) / w))
+
+
+def learn_bar_extent(img: np.ndarray, fill_bgr: Sequence[int], tolerance: float,
+                     fraction: float) -> Optional[tuple[float, float]]:
+    """Where the bar lies inside a looser crop, from a frame whose true fill
+    *fraction* is known (read by OCR): ``(x0, x1)`` as fractions of the crop
+    width. The fill starts at the bar's left end and covers *fraction* of it."""
+    if not (0.1 <= fraction <= 1.0):
+        return None
+    span = fill_span(img, fill_bgr, tolerance)
+    if span is None:
+        return None
+    w = img.shape[1]
+    s, e = span
+    length = (e - s + 1) / fraction
+    if length < 20 or s + length > w * 1.02:     # too short to be useful, or not inside the crop
+        return None
+    return s / w, min(1.0, (s + length) / w)
+
+
+def crop_extent(img: np.ndarray, extent: Sequence[float]) -> np.ndarray:
+    w = img.shape[1]
+    x0, x1 = int(round(extent[0] * w)), int(round(extent[1] * w))
+    return img[:, max(0, x0): max(x0 + 1, min(w, x1))]
 
 
 def locate_range_text(results: Sequence[OcrResult], img_w: int, img_h: int

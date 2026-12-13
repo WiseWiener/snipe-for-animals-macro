@@ -1,5 +1,5 @@
 """The whole macro (calibration, engine, modules) running on the *Windows*
-backend, with the simulated game behind a fake Win32 layer.
+backend, with the simulated game behind a fake Win32 layer (and a fake OCR).
 
 The fake answers Win32 queries from the simulator: EnumWindows sees a
 "RobloxPlayerBeta" window, BitBlt/PrintWindow return the rendered game, and
@@ -32,6 +32,7 @@ class SimWinApi:
         self.records: list[tuple[float, str, tuple]] = []
         self.grabs = 0
         self.prints = 0
+        self.last_grab = (0, 0, 1, 1)
 
     # windows
     def _client(self):
@@ -39,6 +40,7 @@ class SimWinApi:
         return int(o.window_x), int(o.window_y), int(o.width_pt), int(o.height_pt)
 
     def top_level_windows(self):
+        self.game.update(self.game.clock.now())       # the simulated game moves on with time
         out = [GAME_HWND] if self.game.window_open else []
         if self.other_window is not None:
             out = [OTHER_HWND] + out if self.other_in_front else out + [OTHER_HWND]
@@ -51,7 +53,7 @@ class SimWinApi:
         return True
 
     def is_minimized(self, h):
-        return False
+        return h == GAME_HWND and self.game.minimized
 
     def is_cloaked(self, h):
         return False
@@ -98,6 +100,7 @@ class SimWinApi:
     # capture
     def grab_screen(self, x, y, w, h):
         self.grabs += 1
+        self.last_grab = (x, y, w, h)
         cx, cy, _, _ = self._client()
         img = self.game.render(self.game.clock.now(), (x - cx, y - cy, w, h))
         assert img.shape[:2] == (h, w)
@@ -146,7 +149,6 @@ class SimWinApi:
                 k = i.u.ki
                 assert k.dwFlags & W.KEYEVENTF_SCANCODE
                 name = SCAN_TO_KEY[(k.wScan, bool(k.dwFlags & W.KEYEVENTF_EXTENDEDKEY))]
-                self.game.key(name, not (k.dwFlags & W.KEYEVENTF_KEYUP), now)
                 self.records.append((now, "key", (name,)))
         return len(inputs)
 
@@ -168,12 +170,35 @@ class SimWinApi:
         self.cursor = (int(x), int(y))
 
 
+class FakeWinOcr:
+    """Answers like Windows.Media.Ocr would for the area the platform last
+    grabbed from the screen (the image may be that grab enlarged)."""
+
+    usable = True
+
+    def __init__(self, api):
+        self.api = api
+
+    def recognize(self, image):
+        gx, gy, gw, gh = self.api.last_grab
+        cx, cy, _, _ = self.api._client()
+        rx, ry = gx - cx, gy - cy
+        kx, ky = image.shape[1] / gw, image.shape[0] / gh
+        out = []
+        for text, (x, y, w, h) in self.api.game.visible_texts():
+            mx, my = x + w / 2, y + h / 2
+            if rx <= mx <= rx + gw and ry <= my <= ry + gh:
+                out.append(W.OcrResult(text, (int((x - rx) * kx), int((y - ry) * ky), int(w * kx), int(h * ky))))
+        return out
+
+
 def win_factory(game):
     return W.WinPlatform(api=SimWinApi(game), ocr=None, clock=game.clock)
 
 
-def perfect_rate(game):
-    return sum(r.perfect for r in game.throws) / max(1, len(game.throws))
+def win_ocr_factory(game):
+    api = SimWinApi(game)
+    return W.WinPlatform(api=api, ocr=FakeWinOcr(api), clock=game.clock)
 
 
 def clicks_inside_window(api):
@@ -182,100 +207,108 @@ def clicks_inside_window(api):
     return all(cx <= x < cx + cw and cy <= y < cy + ch for x, y in pts)
 
 
-@pytest.mark.parametrize("meter_motion", ["triangle", "ease"])
-def test_throwing_on_windows_backend(rig_factory, meter_motion):
-    # A 1280×720 windowed Roblox at (200, 150) on a 1080p screen.
-    rig = rig_factory(platform_factory=win_factory, width_pt=1280, height_pt=720, window_x=200,
-                      window_y=150, meter_motion=meter_motion)
-    assert rig.meter_cal.marker_seen and rig.meter_cal.marker_moves
-    rig.run(90)
-    rig.stop()
-    api = rig.platform.api
-    assert len(rig.game.throws) >= 20
-    assert perfect_rate(rig.game) >= 0.9, [r.value for r in rig.game.throws]
-    assert rig.engine.stats.get("failures") == 0
-    assert clicks_inside_window(api)
-    assert api.grabs > 100 and api.prints == 0
-
-
-def test_training_on_windows_backend(rig_factory):
-    rig = rig_factory(platform_factory=win_factory, mode="train", width_pt=1280, height_pt=720,
-                      window_x=0, window_y=0)
-    rig.profile.general.activity = "train"
-    rig.run(120)
-    rig.stop()
-    g = rig.game
-    assert g.bonus_clicks >= 15, (g.bonus_clicks, g.ignored_clicks)
-    assert g.ignored_clicks <= 2
-    assert clicks_inside_window(rig.platform.api)
-
-
-def test_window_behind_roblox_is_ignored_and_one_in_front_pauses(rig_factory):
-    rig = rig_factory(platform_factory=win_factory, width_pt=1280, height_pt=720, window_x=200, window_y=150)
-    api = rig.platform.api
-    o = rig.game.o
-    mx = int(o.window_x + o.meter_region[0] * o.width_pt) - 20
-    my = int(o.window_y + o.meter_region[1] * o.height_pt)
-    api.other_window = (mx, my, 300, 200)
-    api.other_in_front = False          # overlapping, but behind Roblox
-    rig.run(20)
-    assert api.prints == 0 and len(rig.game.throws) >= 4
-    # The user clicks the other window: it comes to the front and takes focus.
-    api.other_in_front = True
-    rig.run(5)
-    downs = sum(1 for r in api.records if r[1] == "down")
-    rig.run(10)
-    # Default focus_lost_action is "wait": input is held until Roblox is in front again.
-    assert rig.engine.status.value == "Waiting" and rig.engine.state.value == "Roblox not focused"
-    assert sum(1 for r in api.records if r[1] == "down") == downs     # no clicks while not in front
-    api.other_in_front = False
-    n = len(rig.game.throws)
-    rig.run(15)
-    assert len(rig.game.throws) > n                                    # resumes by itself
-    rig.stop()
-
-
-def test_printwindow_capture_keeps_throwing_when_overlapped(rig_factory):
-    """An always-on-top window (not focused) overlapping Roblox's meter."""
-    rig = rig_factory(platform_factory=win_factory, width_pt=1280, height_pt=720, window_x=200, window_y=150)
-    api = rig.platform.api
-    o = rig.game.o
-    mx = int(o.window_x + o.meter_region[0] * o.width_pt) - 20
-    my = int(o.window_y + o.meter_region[1] * o.height_pt)
-    api.other_window = (mx, my, 60, 60)
-    api.other_in_front = True
-    api.foreground_window = lambda: GAME_HWND            # Roblox keeps keyboard focus
-    rig.engine.platform.point_is_unobscured = lambda w, x, y: True   # clicks land on Roblox's centre area
-    rig.run(60)
-    rig.stop()
-    assert api.prints > 50
-    assert len(rig.game.throws) >= 12
-    assert perfect_rate(rig.game) >= 0.9, [r.value for r in rig.game.throws]
-
-
-def test_user_mouse_move_pauses_on_windows_backend(rig_factory):
-    rig = rig_factory(platform_factory=win_factory, width_pt=1280, height_pt=720, window_x=200, window_y=150)
-    rig.run(10)
-    rig.platform.api.user_moves_mouse(5, 5)
-    rig.run(5)
-    assert rig.engine.status.value == "Paused"
-    rig.stop()
-
-
-def test_focus_loss_pauses_on_windows_backend(rig_factory):
-    rig = rig_factory(platform_factory=win_factory, width_pt=1280, height_pt=720, window_x=200, window_y=150)
-    rig.run(10)
-    n = len(rig.game.throws)
-    rig.game.focused = False
-    rig.run(10, stop_on_pause=False)
-    rig.stop()
-    assert len(rig.game.throws) <= n + 1
+WIN = dict(width_pt=1280, height_pt=720, window_x=200, window_y=150)
 
 
 def test_frames_are_one_pixel_per_point(rig_factory):
-    rig = rig_factory(platform_factory=win_factory, calibrate_meter=False, width_pt=1280, height_pt=720,
-                      window_x=200, window_y=150)
+    rig = rig_factory(platform_factory=win_factory, calibrate=False, **WIN)
     w = rig.platform.find_game_window(["Roblox"])
     f = rig.platform.capture(w)
     assert f.scale == 1.0 and f.image.shape == (720, 1280, 3)
     assert np.array_equal(f.image, rig.game.render(rig.clock.now()))
+    sub = rig.platform.capture(w, (100, 50, 200, 40))            # a region capture
+    assert sub.image.shape == (40, 200, 3)
+    assert rig.platform.api.last_grab == (300, 200, 200, 40)
+
+
+def test_monitoring_with_ocr_on_windows_backend(rig_factory):
+    rig = rig_factory(platform_factory=win_ocr_factory, start_range=600, **WIN)
+    assert rig.cal.reading is not None and rig.cal.reading.gate == 750
+    rig.run(120)
+    rig.stop()
+    info = rig.engine.stats.snapshot()["info"]["range"]
+    assert info["source"] == "ocr" and rig.engine.stats.get("gates") == 1
+    assert info["rate_per_min"] == pytest.approx(400, rel=0.1)
+    assert rig.platform.api.records == []                          # observation only
+    assert rig.platform.api.prints == 0                            # unobstructed: screen grabs
+
+
+def test_bar_reader_on_windows_backend(rig_factory):
+    from sfa_macro import calibration as cal
+    from sfa_macro.config import Region
+    rig = rig_factory(platform_factory=win_factory, calibrate=False, **WIN)
+    frame = rig.platform.capture(rig.platform.find_game_window(["Roblox"]))
+    c = cal.manual_range_region(rig.platform, rig.profile, frame, Region(*rig.game.o.bar_rect))
+    cal.apply_range_calibration(rig.profile, c)
+    bx, by, bw, bh = rig.game.o.bar_rect
+    rig.profile.range.fill_color = cal.sample_color(frame, int((bx + 0.01) * 1280), int((by + bh * 0.2) * 720))
+    rig.run(60)
+    rig.stop()
+    info = rig.engine.stats.snapshot()["info"]["range"]
+    assert info["source"] == "bar"
+    assert info["fraction"] == pytest.approx(rig.game.range / 750, abs=0.04)
+
+
+def _popup_rule(rig):
+    from sfa_macro import calibration as cal
+    from sfa_macro.config import Region, WatcherRule
+    rig.game.popup_visible = True
+    w = rig.platform.find_game_window(["Roblox"])
+    px, py, pw, ph = rig.game.popup_rect_pt()
+    ref = cal.save_template(rig.library, "popup", [rig.platform.capture(w)], Region(px / 1280, py / 720,
+                                                                                    pw / 1280, ph / 720))
+    rig.game.popup_visible = False
+    rig.profile.watchers.rules.append(WatcherRule(name="Popup", template=ref, action="click", cooldown_s=5,
+                                                  check_interval_s=1))
+
+
+def test_click_watcher_on_windows_backend(rig_factory):
+    rig = rig_factory(platform_factory=win_ocr_factory, popup_at=15, **WIN)
+    _popup_rule(rig)
+    rig.run(40)
+    rig.stop()
+    api = rig.platform.api
+    assert rig.game.popups_closed == 1
+    assert clicks_inside_window(api)
+    assert sum(1 for r in api.records if r[1] == "down") == 1
+
+
+def test_no_click_when_another_window_is_in_front(rig_factory):
+    rig = rig_factory(platform_factory=win_ocr_factory, popup_at=15, **WIN)
+    _popup_rule(rig)
+    api = rig.platform.api
+    api.other_window = (250, 200, 300, 200)
+    api.other_in_front = True                                    # the user is using another app
+    rig.run(40)
+    assert rig.game.popups_closed == 0
+    assert not [r for r in api.records if r[1] == "down"]
+    assert rig.engine.stats.get("readings_ok") > 10              # still monitoring
+    api.other_in_front = False
+    rig.run(20)
+    rig.stop()
+    assert rig.game.popups_closed == 1 and clicks_inside_window(api)
+
+
+def test_click_refused_where_another_window_overlaps_the_target(rig_factory):
+    """Roblox is focused, but an always-on-top window covers the popup: no click through it."""
+    rig = rig_factory(platform_factory=win_ocr_factory, popup_at=15, **WIN)
+    _popup_rule(rig)
+    api = rig.platform.api
+    px, py, pw, ph = rig.game.popup_rect_pt()
+    api.other_window = (int(200 + px), int(150 + py), int(pw), int(ph))
+    api.other_in_front = True
+    api.foreground_window = lambda: GAME_HWND
+    rig.run(40)
+    rig.stop()
+    assert rig.game.popups_closed == 0
+    assert not [r for r in api.records if r[1] == "down"]
+
+
+def test_minimized_on_windows_backend(rig_factory):
+    from sfa_macro.core.state import GameState
+    rig = rig_factory(platform_factory=win_ocr_factory, minimize_at=20, restore_at=60, **WIN)
+    rig.run(40)
+    assert rig.engine.state == GameState.MINIMIZED and rig.engine.is_alive()
+    rig.run(40)
+    rig.stop()
+    assert rig.engine.state == GameState.TRAINING

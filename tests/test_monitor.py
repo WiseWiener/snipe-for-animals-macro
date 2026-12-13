@@ -1,0 +1,312 @@
+"""The whole macro on the simulator: Training Monitor, Disconnect Watch,
+watchers and the engine's window handling (virtual clock, no real time).
+
+These prove the logic against a *simulated* game. They say nothing about the
+real game's look; that needs real screenshots (docs/TESTING.md)."""
+import pytest
+
+from sfa_macro import calibration as cal
+from sfa_macro.config import Region, WatcherRule
+from sfa_macro.core.state import EngineStatus, GameState
+
+
+def range_info(rig):
+    return rig.engine.stats.snapshot()["info"].get("range", {})
+
+
+@pytest.fixture
+def rig(rig_factory):
+    def make(**kw):
+        r = rig_factory(**kw)
+        r._notes = []
+        orig = r.engine.events.emit
+
+        def emit(kind, payload=None):
+            if kind == "notify":
+                r._notes.append(payload)
+            return orig(kind, payload)
+        r.engine.events.emit = emit
+        return r
+    return make
+
+
+def titles(r):
+    return " | ".join(f"{n['title']}: {n['message']}" for n in r._notes)
+
+
+def test_auto_calibration_finds_the_bar(rig):
+    r = rig()
+    assert r.cal.reading is not None and r.cal.reading.source == "ocr" and r.cal.method == "auto"
+    reg = r.profile.range.region
+    bx, by, bw, bh = r.game.o.bar_rect
+    # The region covers the bar's text and stays near the top of the window.
+    assert reg.x <= bx + bw * 0.3 and reg.x + reg.w >= bx + bw * 0.7 and reg.y < 0.15
+
+
+def test_monitoring_measures_rate_and_never_sends_input(rig):
+    r = rig()
+    r.run(150)
+    info = range_info(r)
+    assert r.engine.stats.get("readings_ok") >= 50
+    assert r.engine.stats.get("readings_failed") == 0
+    expected = r.game.o.per_shot / r.game.o.shot_interval_s * 60
+    assert info["rate_per_min"] == pytest.approx(expected, rel=0.1)
+    assert info["eta_s"] is not None and info["eta_s"] > 0
+    per_sample = r.game.o.per_shot * r.profile.range.sample_interval_s / r.game.o.shot_interval_s
+    assert info["current"] == pytest.approx(r.game.range, abs=per_sample * 2)     # at most a sample behind
+    assert r.engine.state == GameState.TRAINING
+    assert r.platform.input_log == []                 # observation only
+    r.stop()
+
+
+def test_gate_and_new_area_alert(rig):
+    r = rig(start_range=700)
+    r.run(40)
+    info = range_info(r)
+    assert r.engine.stats.get("gates") >= 1
+    assert info["gate"] == 3000 and info["area"] == "JUNGLE"
+    assert "New area" in titles(r) or "area" in titles(r).lower()
+    r.stop()
+
+
+def test_target_range_alert_fires_once(rig):
+    r = rig(profile_edit=lambda p: setattr(p.range, "target_range", 300))
+    r.run(80)
+    assert titles(r).count("Target") == 1
+    r.stop()
+
+
+def test_stall_detected_then_recovers(rig):
+    r = rig(stop_training_at=60, resume_training_at=400)
+    r.run(55)
+    assert r.engine.state == GameState.TRAINING
+    r.run(300, until=lambda x: x.engine.state == GameState.TRAINING_STALLED)
+    assert r.engine.state == GameState.TRAINING_STALLED
+    stalled_at = r.sim_elapsed
+    # Not before the configured minimum, not absurdly late.
+    assert 60 + r.profile.range.stall_after_s - 5 <= stalled_at <= 60 + 300
+    assert r.engine.stats.get("stalls") == 1 and "stopped" in titles(r).lower()
+    assert r.engine.status == EngineStatus.RUNNING            # pause_on_stall is off by default
+    r.run(500 - r.sim_elapsed + 10, until=lambda x: x.engine.state == GameState.TRAINING)
+    assert r.engine.state == GameState.TRAINING
+    r.stop()
+
+
+def test_pause_on_stall_when_enabled(rig):
+    r = rig(stop_training_at=20, profile_edit=lambda p: setattr(p.range, "pause_on_stall", True))
+    r.run(400)
+    assert r.engine.status == EngineStatus.PAUSED
+    r.stop()
+
+
+def test_bar_hidden_reports_not_visible_and_recovers(rig):
+    r = rig(hide_bar_at=30, show_bar_at=150)
+    r.run(140)
+    assert r.engine.state == GameState.RANGE_NOT_VISIBLE
+    assert "not visible" in titles(r).lower()
+    r.run(30)
+    assert r.engine.state == GameState.TRAINING
+    r.stop()
+
+
+def test_garbled_ocr_never_produces_impossible_readings(rig):
+    r = rig(ocr_garble=0.3, ocr_fail=0.1, seed=3)
+    seen = []
+    for _ in range(30):
+        r.run(5)
+        cur = range_info(r).get("current")
+        if cur is not None:
+            seen.append(cur)
+    assert len(seen) > 20
+    assert all(b >= a - 1 for a, b in zip(seen, seen[1:], strict=False)), seen        # never goes backwards
+    assert max(seen) <= r.game.range + 1                                 # never ahead of the game
+    assert r.engine.stats.get("stalls") == 0
+    r.stop()
+
+
+def _sample_fill(r):
+    frame = r.platform.capture(r.platform.window())
+    bx, by, bw, bh = r.game.o.bar_rect
+    px, py = int((bx + 0.01) * frame.image.shape[1]), int((by + bh * 0.2) * frame.image.shape[0])
+    return cal.sample_color(frame, px, py)
+
+
+def test_bar_reader_without_ocr_after_tight_manual_selection(rig):
+    r = rig(ocr_available=False, calibrate=False)
+    with pytest.raises(cal.CalibrationError):
+        cal.auto_calibrate_range(r.platform, r.profile)
+    frame = r.platform.capture(r.platform.window())
+    c = cal.manual_range_region(r.platform, r.profile, frame, Region(*r.game.o.bar_rect))
+    cal.apply_range_calibration(r.profile, c)
+    r.profile.range.fill_color = _sample_fill(r)
+    assert r.profile.range.bar_extent == [0.0, 1.0]
+    r.run(120)
+    info = range_info(r)
+    assert info["source"] == "bar"
+    assert info["fraction"] == pytest.approx(r.game.range / r.game.gate()[1], abs=0.04)
+    assert r.engine.stats.get("readings_ok") >= 30
+    r.stop()
+
+
+def test_bar_reader_takes_over_when_ocr_stops(rig):
+    r = rig()                                   # auto-calibrated: a loose box around the text
+    r.profile.range.fill_color = _sample_fill(r)
+    assert r.profile.range.bar_extent is None
+    r.run(40)                                   # the bar's ends are learned from OCR frames
+    r.game.o.ocr_available = False
+    r.run(40)
+    info = range_info(r)
+    assert info["source"] == "bar" and info["estimated"]
+    assert r.game.range < 750                         # still in the first area
+    assert info["gate"] == 750                        # scaled to the gate OCR last read
+    assert info["current"] == pytest.approx(r.game.range, abs=750 * 0.03)
+    assert info["rate_per_min"] == pytest.approx(400, rel=0.15) and info["eta_s"] > 0
+    assert r.engine.stats.get("stalls") == 0
+    r.stop()
+
+
+def test_bar_reader_notices_a_gate_without_ocr(rig):
+    r = rig(start_range=560)
+    r.profile.range.fill_color = _sample_fill(r)
+    r.run(20)                                         # extent learned from OCR
+    r.game.o.ocr_available = False
+    r.run(60)                                         # bar fills, empties: next area
+    info = range_info(r)
+    assert r.game.area_index == 1
+    assert r.engine.stats.get("gates") == 1
+    assert "unlocked" in titles(r) and "not known" in titles(r)
+    assert info["gate"] == 1.0 and info["fraction"] == pytest.approx(r.game.range / 3000, abs=0.04)
+    assert r.engine.stats.get("stalls") == 0
+    r.stop()
+
+
+def test_bar_reader_is_not_guessed_without_extent(rig):
+    r = rig()
+    r.profile.range.fill_color = _sample_fill(r)
+    r.game.o.ocr_available = False              # OCR gone before any extent was learned
+    r.run(90)
+    assert r.engine.state == GameState.RANGE_NOT_VISIBLE   # says so, rather than reading 0 %
+    r.stop()
+
+
+def test_disconnect_detected_without_clicking(rig):
+    r = rig(disconnect_at=40)
+    r.run(70)
+    assert r.engine.state == GameState.DISCONNECTED
+    assert r.engine.stats.get("disconnects") == 1
+    assert "idle" in titles(r).lower() or "disconnect" in titles(r).lower()
+    assert r.platform.input_log == []                 # never clicks Reconnect
+    r.run(60)
+    assert r.engine.stats.get("disconnects") == 1     # notified once, no loop
+    r.stop()
+
+
+def test_minimized_roblox_waits_and_resumes(rig):
+    r = rig(minimize_at=30, restore_at=90)
+    r.run(60)
+    assert r.engine.state == GameState.MINIMIZED and r.engine.is_alive()
+    r.run(60)
+    assert r.engine.state == GameState.TRAINING
+    assert r.engine.stats.get("stalls") == 0
+    r.stop()
+
+
+def test_closed_roblox_stops_after_grace(rig):
+    r = rig(close_at=20)
+    r.run(60)
+    assert not r.engine.is_alive() or r.engine.status == EngineStatus.STOPPED
+    assert "Roblox" in r.engine.last_reason
+    assert r.platform.input_log == []
+
+
+def _popup_rule(r, action):
+    r.game.popup_visible = True
+    w = r.platform.window()
+    frames = [r.platform.capture(w)]
+    px, py, pw, ph = r.game.popup_rect_pt()
+    W, H = r.game.o.width_pt, r.game.o.height_pt
+    region = Region(px / W, py / H, pw / W, ph / H)
+    ref = cal.save_template(r.library, "popup", frames, region)
+    r.game.popup_visible = False
+    rule = WatcherRule(name="New dummy", template=ref, action=action, cooldown_s=5, check_interval_s=1)
+    r.profile.watchers.rules.append(rule)
+    return rule
+
+
+def test_watcher_notifies_and_respects_hourly_cap(rig):
+    r = rig(popup_at=20)
+    rule = _popup_rule(r, "notify")
+    rule.max_actions_per_hour = 3
+    r.run(200)
+    assert r.engine.stats.get("watcher_actions") == 3                    # popup stays up: capped
+    assert r.platform.input_log == []
+    r.stop()
+
+
+def test_click_watcher_closes_popup_inside_window_only(rig):
+    from tests.conftest import inputs_inside_window
+    r = rig(popup_at=20)
+    _popup_rule(r, "click")
+    r.run(60)
+    assert r.game.popups_closed == 1
+    assert inputs_inside_window(r.platform)
+    assert r.engine.stats.get("clicks") >= 1
+    r.stop()
+
+
+def test_click_watcher_waits_while_user_uses_the_mouse(rig):
+    r = rig(popup_at=20)
+    _popup_rule(r, "click")
+    for i in range(20):              # the user keeps moving the mouse every 2 s
+        r.platform.user_moves_mouse(300 + i * 7, 300)
+        r.run(2)
+    assert r.game.popups_closed == 0
+    assert not [k for _, k, _ in r.platform.input_log if k == "down"]
+    assert r.engine.status == EngineStatus.RUNNING        # monitoring continues
+    r.run(30)                         # user stops: the click happens
+    assert r.game.popups_closed == 1
+    r.stop()
+
+
+def test_click_watcher_needs_roblox_in_front(rig):
+    r = rig(popup_at=20)
+    _popup_rule(r, "click")
+    r.game.focused = False
+    r.run(60)
+    assert r.game.popups_closed == 0 and r.platform.input_log == []
+    assert r.engine.stats.get("readings_ok") > 10          # observation works in the background
+    r.game.focused = True
+    r.run(20)
+    assert r.game.popups_closed == 1
+    r.stop()
+
+
+def test_pause_watcher(rig):
+    r = rig(popup_at=20)
+    _popup_rule(r, "pause")
+    r.run(60)
+    assert r.engine.status == EngineStatus.PAUSED
+    r.stop()
+
+
+def test_emergency_stop_releases_and_stops(rig):
+    r = rig()
+    r.run(10)
+    r.engine.emergency_stop()
+    r.clock.limit = None
+    import time
+    end = time.time() + 2
+    while r.engine.is_alive() and time.time() < end:
+        time.sleep(0.01)
+    assert r.engine.last_reason == "EMERGENCY STOP"
+    assert not r.engine.is_alive()
+
+
+def test_detection_report(rig):
+    r = rig(popup_at=0)
+    _popup_rule(r, "notify")
+    r.game.popup_visible = True
+    rep = cal.detection_report(r.platform, r.profile, r.library)
+    assert rep.lines()
+    assert rep.range_reading is not None and rep.range_reading.gate == 750
+    assert rep.watchers and rep.watchers[0][0] == "New dummy" and rep.watchers[0][2] > 0.85

@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import copy
 import logging
 from dataclasses import dataclass, field
 from typing import Optional
@@ -21,7 +22,7 @@ import numpy as np
 
 from .config import Profile, Region, TemplateRef
 from .platform.base import Frame, Platform, PlatformError
-from .vision.rangebar import (RangeReading, bar_fill_fraction, bar_region_around_text, locate_range_text,
+from .vision.rangebar import (RangeReading, bar_fill_fraction, bar_region_around_text, crop_extent, locate_range_text,
                               prepare_for_ocr, read_from_ocr)
 from .vision.screen import downscale_frame
 from .vision.templates import TemplateLibrary
@@ -93,6 +94,7 @@ class RangeCalibration:
     window_size: tuple[int, int] = (0, 0)
     fill_color: Optional[list] = None
     notes: list = field(default_factory=list)
+    bar_extent: Optional[list] = None   # [0, 1] when the region was drawn tightly around the bar
 
 
 def read_region(platform: Platform, frame: Frame, region: Region, profile: Profile) -> Optional[RangeReading]:
@@ -109,8 +111,8 @@ def read_region(platform: Platform, frame: Frame, region: Region, profile: Profi
             r = read_from_ocr(platform.ocr(variant))
             if r is not None:
                 return r
-    if rc.fill_color and rc.reader in ("auto", "bar"):
-        f = bar_fill_fraction(img, rc.fill_color, rc.fill_tolerance)
+    if rc.fill_color and rc.bar_extent and rc.reader in ("auto", "bar"):
+        f = bar_fill_fraction(crop_extent(img, rc.bar_extent), rc.fill_color, rc.fill_tolerance)
         if f is not None:
             return RangeReading(f, 1.0, "", f"{f:.1%} of bar", 1.0 / max(img.shape[1], 1), "bar")
     return None
@@ -145,7 +147,11 @@ def manual_range_region(platform: Platform, profile: Profile, frame: Frame, regi
     if not region.is_valid():
         raise CalibrationError("The selected area is too small.")
     win = frame.window
-    cal = RangeCalibration(region, read_region(platform, frame, region, profile), "manual", (int(win.w), int(win.h)))
+    # A manual selection is drawn tightly around the bar, so the bar spans it.
+    trial = copy.deepcopy(profile)
+    trial.range.bar_extent = [0.0, 1.0]
+    cal = RangeCalibration(region, read_region(platform, frame, region, trial), "manual", (int(win.w), int(win.h)),
+                           bar_extent=[0.0, 1.0])
     if cal.reading is None:
         cal.notes.append("The Range could not be read from that area yet. If OCR is unavailable, sample the bar's "
                          "fill colour so the bar-fill reader can be used.")
@@ -156,6 +162,7 @@ def apply_range_calibration(profile: Profile, cal: RangeCalibration) -> None:
     rc = profile.range
     rc.region = cal.region
     rc.calib_width, rc.calib_height = cal.window_size
+    rc.bar_extent = list(cal.bar_extent) if cal.bar_extent else None
     if cal.fill_color is not None:
         rc.fill_color = cal.fill_color
 
@@ -217,7 +224,8 @@ def detection_report(platform: Platform, profile: Profile, library: TemplateLibr
         t = library.load(rule.template)
         if t is None:
             continue
-        search = None if rule.search_whole_window or rule.template.region is None else rule.template.region.expanded(0.5)
+        search = (None if rule.search_whole_window or rule.template.region is None
+                  else rule.template.region.expanded(0.5))
         m = matcher.find(frame, t, rule.template, search, rule.threshold, gray=gray)
         if m:
             rep.watchers.append((rule.name, Region.from_pixels(m.x, m.y, m.w, m.h, frame.width, frame.height),

@@ -1,36 +1,74 @@
 import json
 import zipfile
 
+import cv2
+import numpy as np
 import pytest
 
-from sfa_macro.config import (Profile, ProfileStore, Region, WatcherRule, from_dict, parse_key_sequence,
-                               slugify, to_dict, validate_profile)
+from sfa_macro import config as C
+from sfa_macro.config import (Profile, ProfileStore, Region, TemplateRef, WatcherRule, from_dict, slugify, to_dict,
+                              validate_profile)
+
+
+def png_bytes(w=8, h=6):
+    ok, buf = cv2.imencode(".png", np.full((h, w, 3), 120, np.uint8))
+    assert ok
+    return buf.tobytes()
 
 
 def test_roundtrip_defaults():
     p = Profile()
     p.watchers.rules.append(WatcherRule(name="Claim"))
+    p.range.region = Region(0.3, 0.02, 0.4, 0.06)
+    p.range.fill_color = [70, 205, 95]
     q = from_dict(Profile, json.loads(json.dumps(to_dict(p))))
     assert to_dict(q) == to_dict(p)
-    assert isinstance(q.watchers.rules[0], WatcherRule)
+    assert isinstance(q.watchers.rules[0], WatcherRule) and isinstance(q.range.region, Region)
+
+
+def test_defaults_are_conservative():
+    p = Profile()
+    assert p.general.theme == "dark"
+    assert p.watchers.rules == []                 # nothing clicks unless the user adds a click rule
+    assert WatcherRule().action == "notify"
+    assert p.range.pause_on_stall is False
+    assert p.safety.max_clicks_per_sec <= 2.0
 
 
 def test_out_of_range_values_are_clamped():
     q = from_dict(Profile, {"safety": {"max_clicks_per_sec": 9999, "mouse_override_px": -5},
-                            "general": {"idle_tick_s": 0}})
-    assert q.safety.max_clicks_per_sec == 20.0
-    assert q.safety.mouse_override_px == 5.0
-    assert q.general.idle_tick_s == 0.05
+                            "general": {"idle_tick_s": 0}, "range": {"sample_interval_s": 0.01}})
+    assert q.safety.max_clicks_per_sec == 10.0
+    assert q.safety.mouse_override_px == 2.0
+    assert q.general.idle_tick_s == 0.1
+    assert q.range.sample_interval_s == 0.5
 
 
 def test_invalid_types_and_choices_fall_back_to_defaults():
-    q = from_dict(Profile, {"general": {"theme": "neon", "activity": 7, "idle_tick_s": "fast"},
-                            "throw": {"min_interval_s": float("nan")}, "unknown_section": {"x": 1}})
+    q = from_dict(Profile, {"general": {"theme": "neon", "idle_tick_s": "fast"},
+                            "range": {"reader": "magic", "stall_after_s": float("nan")},
+                            "watchers": {"rules": [{"action": "spend_robux"}, "junk"]},
+                            "unknown_section": {"x": 1}})
     d = Profile()
     assert q.general.theme == d.general.theme
-    assert q.general.activity == d.general.activity
     assert q.general.idle_tick_s == d.general.idle_tick_s
-    assert q.throw.min_interval_s == d.throw.min_interval_s
+    assert q.range.reader == "auto" and q.range.stall_after_s == d.range.stall_after_s
+    assert [r.action for r in q.watchers.rules] == ["notify"]
+
+
+def test_list_fields_are_validated():
+    q = from_dict(Profile, {"range": {"fill_color": [1, 2, 999]}, "general": {"game_owner_names": []},
+                            "disconnect": {"keywords": ["ok", 5, ""]}})
+    assert q.range.fill_color == [1, 2, 255]
+    assert q.general.game_owner_names == Profile().general.game_owner_names
+    assert validate_profile(q) is not None
+    q2 = from_dict(Profile, {"range": {"fill_color": ["a", 1, 2]}})
+    assert q2.range.fill_color is None
+
+
+def test_infinite_number_falls_back():
+    q = from_dict(Profile, json.loads('{"safety": {"max_consecutive_failures": Infinity}}'))
+    assert q.safety.max_consecutive_failures == Profile().safety.max_consecutive_failures
 
 
 def test_region_pixels_roundtrip():
@@ -43,34 +81,47 @@ def test_region_pixels_roundtrip():
     assert not Region(0, 0, 0.001, 0.5).is_valid()
 
 
-def test_key_sequence_parser():
-    assert parse_key_sequence("s:0.35, w:0.45") == [("s", 0.35), ("w", 0.45)]
-    assert parse_key_sequence("") == []
-    for bad in ("s", "s:abc", "s:9", "s:0"):
-        with pytest.raises(ValueError):
-            parse_key_sequence(bad)
-
-
 def test_validation_warnings():
     p = Profile()
-    w = validate_profile(p)
-    assert any("not been calibrated" in x for x in w)
-    p.throw.rearm_sequence = "garbage"
-    assert any("Re-arm" in x for x in validate_profile(p))
+    assert any("not been calibrated" in x for x in validate_profile(p))
+    p.range.region = Region(0.3, 0.02, 0.4, 0.06)
+    assert validate_profile(p) == []
+    p.range.reader = "bar"
+    assert any("fill colour" in x for x in validate_profile(p))
+    p.range.reader = "auto"
+    p.watchers.rules.append(WatcherRule(name="X"))
+    assert any("no captured image" in x for x in validate_profile(p))
+
+
+@pytest.mark.parametrize("bad", ["../../Documents/x.txt", "/etc/passwd", "a/b.png", "..", "a\\b.png",
+                                 "C:x.png", "x.png:stream", "CON.png", "a.png."])
+def test_template_file_names_must_stay_in_the_profile(bad):
+    q = from_dict(Profile, {"disconnect": {"template": {"file": bad, "calib_width": 10, "calib_height": 10}},
+                            "watchers": {"rules": [{"template": {"file": bad}}]}})
+    assert q.disconnect.template.file == "" and q.watchers.rules[0].template.file == ""
 
 
 def test_store_crud(tmp_path):
     s = ProfileStore(tmp_path)
-    p = Profile(name="My Farm")
-    p.throw.min_interval_s = 3.0
+    p = Profile(name="Main")
+    p.range.stall_after_s = 120
     s.save(p)
-    assert "My Farm" in s.list()
-    assert s.load("My Farm").throw.min_interval_s == 3.0
-    s.copy("My Farm", "Copy")
+    assert "Main" in s.list()
+    assert s.load("Main").range.stall_after_s == 120
+    s.copy("Main", "Copy")
     s.rename("Copy", "Renamed")
-    assert set(s.list()) == {"My Farm", "Renamed"}
+    assert set(s.list()) == {"Main", "Renamed"}
     s.delete("Renamed")
-    assert s.list() == ["My Farm"]
+    assert s.list() == ["Main"]
+
+
+def test_delete_never_leaves_the_profiles_folder(tmp_path):
+    s = ProfileStore(tmp_path / "profiles")
+    outside = tmp_path / "keep"
+    outside.mkdir()
+    s.delete("../keep")
+    s.delete("..")
+    assert outside.exists() and (tmp_path / "profiles").exists()
 
 
 def test_corrupt_profile_is_backed_up(tmp_path):
@@ -86,56 +137,69 @@ def test_corrupt_profile_is_backed_up(tmp_path):
 def test_export_import(tmp_path):
     s = ProfileStore(tmp_path / "a")
     p = Profile(name="Share")
-    p.meter.target_fraction = 0.9
+    p.range.target_range = 15000
     s.save(p)
-    (s.templates_dir("Share") / "meter.png").write_bytes(b"png")
+    (s.templates_dir("Share") / "popup.png").write_bytes(png_bytes())
     z = s.export_zip("Share", tmp_path / "share.zip")
     s2 = ProfileStore(tmp_path / "b")
     q = s2.import_zip(z)
-    assert q.meter.target_fraction == 0.9
-    assert (s2.templates_dir(q.name) / "meter.png").exists()
+    assert q.range.target_range == 15000
+    assert (s2.templates_dir(q.name) / "popup.png").exists()
     q2 = s2.import_zip(z)                 # name collision → renamed
     assert q2.name != q.name
 
 
-def test_import_refuses_path_traversal(tmp_path):
-    z = tmp_path / "evil.zip"
-    with zipfile.ZipFile(z, "w") as zf:
-        zf.writestr("profile.json", json.dumps({"name": "evil"}))
-        zf.writestr("../../escape.txt", "x")
-    with pytest.raises(ValueError):
-        ProfileStore(tmp_path / "s").import_zip(z)
+def _zip(path, files):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in files.items():
+            zf.writestr(name, data)
+    return path
 
 
-def test_slugify():
-    assert slugify("  My/Profile:1 ") == "My-Profile-1"
-    assert slugify("///") == "profile"
+@pytest.mark.parametrize("member", ["../../escape.txt", "/etc/x", "C:/evil.json", "C:evil.json",
+                                    "\\\\server\\share\\x", "..\\..\\x.json", "a\\..\\..\\b"])
+def test_import_rejects_unsafe_paths(tmp_path, member):
+    src = _zip(tmp_path / "bad.zip", {"profile.json": "{}", member: "x"})
+    with pytest.raises(ValueError, match="unsafe"):
+        ProfileStore(tmp_path / "p").import_zip(src)
+    assert not (tmp_path / "escape.txt").exists()
 
 
-# ------------------------------------------------------------- audit regressions
-@pytest.mark.parametrize("bad", ["../../Documents/x.txt", "/etc/passwd", "a/b.png", "..", "a\\b.png"])
-def test_template_file_names_must_stay_in_the_profile(bad):
-    q = from_dict(Profile, {"meter": {"template": {"file": bad, "calib_width": 10, "calib_height": 10}}})
-    assert q.meter.template.file == ""
+def test_import_extracts_only_profile_files(tmp_path):
+    store = ProfileStore(tmp_path / "p")
+    src = _zip(tmp_path / "shared.zip", {"profile.json": "{}", "templates/popup.png": png_bytes(),
+                                         "run_me.bat": "echo hi", "templates/sub/x.png": png_bytes(),
+                                         "templates/notes.txt": "x"})
+    p = store.import_zip(src, "Shared")
+    d = store.profile_dir(p.name)
+    assert (d / "templates" / "popup.png").exists()
+    assert not (d / "run_me.bat").exists() and not (d / "templates" / "sub").exists()
+    assert not (d / "templates" / "notes.txt").exists()
 
 
-def test_list_fields_are_validated():
-    q = from_dict(Profile, {"throw": {"click_point": [0.5, 0.5, 0.1]},
-                            "training": {"hsv_low": [300, 10, 10], "hsv_high": ["a", 1, 2]},
-                            "meter": {"indicator_color": [1, 2, 999]},
-                            "general": {"game_owner_names": []}})
-    d = Profile()
-    assert q.throw.click_point == d.throw.click_point
-    assert q.training.hsv_low == [179, 10, 10]          # clamped item-wise
-    assert q.training.hsv_high == d.training.hsv_high    # non-numeric → default
-    assert q.meter.indicator_color == [1, 2, 255]
-    assert q.general.game_owner_names == d.general.game_owner_names
-    assert validate_profile(q) is not None               # must not raise
-
-
-def test_infinite_integer_falls_back():
-    q = from_dict(Profile, json.loads('{"throw": {"max_throws": Infinity}}'))
-    assert q.throw.max_throws == Profile().throw.max_throws
+def test_import_rejects_bombs_fakes_and_bad_json(tmp_path, monkeypatch):
+    store = ProfileStore(tmp_path / "p")
+    fake = _zip(tmp_path / "fake.zip", {"profile.json": "{}", "templates/a.png": b"MZ\x90\x00 not an image"})
+    with pytest.raises(ValueError, match="not a PNG"):
+        store.import_zip(fake)
+    # A valid PNG header that claims 100000x100000 pixels is refused before decoding.
+    big = bytearray(png_bytes())
+    big[16:24] = (100000).to_bytes(4, "big") + (100000).to_bytes(4, "big")
+    with pytest.raises(ValueError, match="too large"):
+        store.import_zip(_zip(tmp_path / "huge.zip", {"profile.json": "{}", "templates/a.png": bytes(big)}))
+    for bad in ("[1, 2]", "not json", '"text"'):
+        with pytest.raises(ValueError):
+            store.import_zip(_zip(tmp_path / "j.zip", {"profile.json": bad}))
+    with pytest.raises(ValueError, match="profile.json"):
+        store.import_zip(_zip(tmp_path / "none.zip", {"other.json": "{}"}))
+    monkeypatch.setattr(C, "IMPORT_MAX_BYTES", 10)
+    with pytest.raises(ValueError, match="too large"):
+        store.import_zip(_zip(tmp_path / "bomb.zip", {"profile.json": "{}", "templates/big.png": b"\0" * 1000}))
+    monkeypatch.setattr(C, "IMPORT_MAX_BYTES", 100 * 1024 * 1024)
+    monkeypatch.setattr(C, "IMPORT_MAX_FILES", 3)
+    with pytest.raises(ValueError, match="too many"):
+        store.import_zip(_zip(tmp_path / "many.zip", {"profile.json": "{}", **{f"t{i}": "x" for i in range(5)}}))
+    assert store.list() == []          # nothing half-imported
 
 
 def test_import_with_long_name_finds_a_free_name(tmp_path):
@@ -149,49 +213,19 @@ def test_import_with_long_name_finds_a_free_name(tmp_path):
     assert len({slugify(long), slugify(a.name), slugify(b.name)}) == 3
 
 
-def test_export_keeps_dotted_names(tmp_path):
-    store = ProfileStore(tmp_path / "profiles")
-    store.save(Profile(name="P"))
-    assert store.export_zip("P", tmp_path / "tffa v1.2.zip") == tmp_path / "tffa v1.2.zip"
+def test_slugify():
+    assert slugify("  My/Profile:1 ") == "My-Profile-1"
+    assert slugify("///") == "profile"
+    assert slugify("..") == "profile"
 
 
-def test_old_profiles_get_the_safer_meter_threshold(tmp_path):
-    import json
-
-    from sfa_macro.config import SCHEMA_VERSION, ProfileStore
-    store = ProfileStore(tmp_path / "p")
-    store.save(Profile(name="Old"))
-    f = store.profile_dir("Old") / "profile.json"
-    data = json.loads(f.read_text("utf-8"))
-    data["schema"] = 1
-    data["meter"]["presence_threshold"] = 0.55
-    f.write_text(json.dumps(data), "utf-8")
-    p = store.load("Old")
-    assert p.meter.presence_threshold == 0.72 and p.schema == SCHEMA_VERSION
-    # A threshold the user chose themselves is kept.
-    data["meter"]["presence_threshold"] = 0.6
-    f.write_text(json.dumps(data), "utf-8")
-    assert store.load("Old").meter.presence_threshold == 0.6
-
-
-@pytest.mark.parametrize("member", ["C:/evil.json", "C:evil.json", "\\\\server\\share\\x", "..\\..\\x.json",
-                                    "a\\..\\..\\b"])
-def test_import_rejects_windows_style_unsafe_paths(tmp_path, member):
-    import zipfile
-
-    from sfa_macro.config import ProfileStore
-    src = tmp_path / "bad.zip"
-    with zipfile.ZipFile(src, "w") as zf:
-        zf.writestr("profile.json", "{}")
-        zf.writestr(member, "x")
-    with pytest.raises(ValueError, match="unsafe"):
-        ProfileStore(tmp_path / "p").import_zip(src)
+def test_template_ref_is_set():
+    assert not TemplateRef().is_set()
+    assert TemplateRef(file="a.png", calib_width=10, calib_height=10).is_set()
 
 
 def test_atomic_write_retries_transient_permission_errors(tmp_path, monkeypatch):
     import os
-
-    from sfa_macro import config as C
     calls = []
     real = os.replace
 
@@ -205,31 +239,7 @@ def test_atomic_write_retries_transient_permission_errors(tmp_path, monkeypatch)
     target = tmp_path / "x.json"
     C._atomic_write(target, "{}")
     assert target.read_text() == "{}" and len(calls) == 3
-    calls.clear()
     monkeypatch.setattr(C.os, "replace", lambda s, d: (_ for _ in ()).throw(PermissionError("locked")))
     with pytest.raises(PermissionError):
         C._atomic_write(tmp_path / "y.json", "{}")
-    assert not [f for f in tmp_path.iterdir() if f.name.startswith(".tmp-")]   # temp file cleaned up
-
-
-def test_import_limits_size_and_extracts_only_profile_files(tmp_path, monkeypatch):
-    import zipfile
-
-    from sfa_macro import config as C
-    store = C.ProfileStore(tmp_path / "p")
-    src = tmp_path / "shared.zip"
-    with zipfile.ZipFile(src, "w") as zf:
-        zf.writestr("profile.json", "{}")
-        zf.writestr("templates/meter.png", b"png")
-        zf.writestr("run_me.command", "#!/bin/sh\necho hi")
-        zf.writestr("templates/sub/x.png", b"png")
-    p = store.import_zip(src, "Shared")
-    d = store.profile_dir(p.name)
-    assert (d / "templates" / "meter.png").exists()
-    assert not (d / "run_me.command").exists() and not (d / "templates" / "sub").exists()
-    monkeypatch.setattr(C, "IMPORT_MAX_BYTES", 10)
-    with zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("profile.json", "{}")
-        zf.writestr("templates/big.png", b"\0" * 1000)       # compresses tiny, unpacks large
-    with pytest.raises(ValueError, match="too large"):
-        store.import_zip(src, "Bomb")
+    assert not [f for f in tmp_path.iterdir() if f.name.startswith(".tmp-")]

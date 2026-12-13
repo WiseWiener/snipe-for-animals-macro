@@ -13,7 +13,7 @@ from sfa_macro.platform.sim import SimGame, SimOptions, SimPlatform
 @pytest.fixture
 def setup():
     clock = VirtualClock()
-    game = SimGame(clock, SimOptions(mode="idle"))
+    game = SimGame(clock, SimOptions())
     plat = SimPlatform(game)
     ctrl = Control()
     si = SafeInput(plat, clock, SafetyConfig(), ctrl)
@@ -79,16 +79,22 @@ def test_halt_blocks_input(setup):
 
 def test_click_rate_limit(setup):
     clock, game, plat, ctrl, si = setup
-    si.configure(SafetyConfig(max_clicks_per_sec=3))
     p = plat.window().frac_to_point(0.5, 0.5)
-    ok = 0
-    for _ in range(10):
-        try:
-            si.click_at(*p, settle_s=0, hold_s=0)
-            ok += 1
-        except InputBlocked:
-            pass
-    assert ok == 3
+
+    def burst():
+        ok = 0
+        for _ in range(10):
+            try:
+                si.click_at(*p, settle_s=0, hold_s=0)
+                ok += 1
+            except InputBlocked:
+                pass
+        return ok
+    assert burst() == 2                       # default: at most 2 clicks per second
+    si.configure(SafetyConfig(max_clicks_per_sec=3))
+    assert burst() == 0                       # raising the limit grants no extra burst
+    clock.wait(1.0)
+    assert burst() == 3
 
 
 def test_key_released_when_interrupted(setup):

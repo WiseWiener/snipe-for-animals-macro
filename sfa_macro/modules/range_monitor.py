@@ -25,8 +25,8 @@ from typing import Optional
 from ..config import Region
 from ..core.state import GameState, PauseRequested
 from ..platform.base import Frame
-from ..vision.rangebar import (RangeReading, bar_fill_fraction, format_range, prepare_for_ocr,
-                               read_from_ocr)
+from ..vision.rangebar import (RangeReading, bar_fill_fraction, crop_extent, format_range, learn_bar_extent,
+                               prepare_for_ocr, read_from_ocr)
 from .base import FeatureModule, Observation
 
 
@@ -61,7 +61,22 @@ class RangeMonitor(FeatureModule):
         self.target_notified = False
         self.size_warned = False
         self.recent_ok: deque[bool] = deque(maxlen=50)
+        self.extent_samples: deque[tuple[float, float]] = deque(maxlen=7)   # learned while OCR works
+        self._last_crop = None
+        self.bar_gate: Optional[tuple[float, str]] = None   # (gate, area) last read by OCR
+        self.pending_drop: Optional[float] = None
         self.restart()
+
+    def bar_extent(self) -> Optional[tuple[float, float]]:
+        """Where the bar lies inside the region: calibrated, or learned from OCR frames."""
+        rc = self.ctx.profile.range
+        if rc.bar_extent:
+            return rc.bar_extent[0], rc.bar_extent[1]
+        if len(self.extent_samples) >= 3:
+            xs0 = sorted(e[0] for e in self.extent_samples)
+            xs1 = sorted(e[1] for e in self.extent_samples)
+            return xs0[len(xs0) // 2], xs1[len(xs1) // 2]
+        return None
 
     def restart(self) -> None:
         self.next_sample = -math.inf
@@ -85,18 +100,21 @@ class RangeMonitor(FeatureModule):
         if crop is None or crop.size == 0:
             return None
         platform = self.ctx.platform
+        self._last_crop = crop
         if rc.reader in ("auto", "ocr") and platform.supports_ocr:
             for img in prepare_for_ocr(crop):
                 r = read_from_ocr(platform.ocr(img))
                 if r is not None:
                     return r
-        if rc.reader in ("auto", "bar") and rc.fill_color:
-            f = bar_fill_fraction(crop, rc.fill_color, rc.fill_tolerance)
+        extent = self.bar_extent()
+        if rc.reader in ("auto", "bar") and rc.fill_color and extent is not None:
+            f = bar_fill_fraction(crop_extent(crop, extent), rc.fill_color, rc.fill_tolerance)
             if f is not None:
-                gate = self.last.reading.gate if self.last and self.last.reading.source == "ocr" else 1.0
+                # Scaled to the gate OCR last read; after an area change
+                # without OCR, only the fraction is known (gate = 1).
+                gate, area = self.bar_gate or (1.0, "")
                 step = 1.0 / max(crop.shape[1], 1)
-                return RangeReading(f * gate, gate, self.last.reading.area if self.last else "",
-                                    f"{f:.1%} of bar", step * gate, "bar")
+                return RangeReading(f * gate, gate, area, f"{f:.1%} of bar", step * gate, "bar")
         return None
 
     def _plausible(self, r: RangeReading) -> bool:
@@ -159,7 +177,28 @@ class RangeMonitor(FeatureModule):
                             "Roblox's window shape changed since you calibrated. If the Range stops being "
                             "read, run calibration again.", "info")
 
+    def _bar_emptied(self, r: RangeReading) -> bool:
+        """With the bar reader, a full bar that suddenly empties means a gate
+        was passed (the fill restarts against the next, unknown, gate)."""
+        if r.source != "bar" or self.last is None or self.last.reading.source != "bar":
+            return False
+        prev = self.last.reading
+        return prev.fraction >= 0.85 and r.fraction <= prev.fraction - 0.4
+
     def _accept(self, t: float, r: RangeReading) -> None:
+        if self._bar_emptied(r):
+            # Seen twice in a row before it is believed (a menu over the bar must not count).
+            if self.pending_drop is None or abs(self.pending_drop - r.fraction) > 0.1:
+                self.pending_drop = r.fraction
+                return
+            self.pending_drop = None
+            old = self.last.reading
+            self.bar_gate = None
+            r = RangeReading(r.fraction, 1.0, "", r.text, r.step / max(r.gate, 1e-9), "bar")
+            self._gate_passed(old, r)
+            self.last = None                      # fresh scale: start the series again
+            self.first = None
+        self.pending_drop = None
         if not self._plausible(r):
             if self.unconfirmed is not None and self._same(self.unconfirmed, r):
                 self.log.info("Range reading %s confirmed twice; accepting it.", r.text)
@@ -170,6 +209,13 @@ class RangeMonitor(FeatureModule):
                 return
         self.unconfirmed = None
         self.last_ok_t = t
+        rc = self.ctx.profile.range
+        if r.source == "ocr":
+            self.bar_gate = (r.gate, r.area)
+        if r.source == "ocr" and rc.fill_color and not rc.bar_extent and self._last_crop is not None:
+            ext = learn_bar_extent(self._last_crop, rc.fill_color, rc.fill_tolerance, r.fraction)
+            if ext is not None:
+                self.extent_samples.append(ext)
         prev = self.last
         sample = Sample(t, r)
         if self.first is None or (prev is not None and r.source != prev.reading.source):
@@ -204,10 +250,12 @@ class RangeMonitor(FeatureModule):
         self.ctx.stats.inc("gates")
         self.changes.clear()          # the rate restarts against the new gate
         area = old.area or "the next area"
-        self.log.warning("Gate passed: %s unlocked (next gate %s).", area, format_range(new.gate))
+        nxt = (f"The next gate is {format_range(new.gate)}." if new.gate > 1 else
+               "The next gate is not known (text recognition is not reading the bar).")
+        self.log.warning("Gate passed: %s unlocked. %s", area, nxt)
         if self.ctx.profile.range.notify_gate:
-            self._alert("New area unlocked", f"Your Range reached {format_range(old.gate)}: {area} is unlocked. "
-                        f"The next gate is {format_range(new.gate)}.")
+            reached = f"Your Range reached {format_range(old.gate)}" if old.gate > 1 else "The Range bar filled up"
+            self._alert("New area unlocked", f"{reached}: {area} is unlocked. {nxt}")
 
     def _check_targets(self, r: RangeReading) -> None:
         rc = self.ctx.profile.range
@@ -288,8 +336,8 @@ class RangeMonitor(FeatureModule):
         r = self.last.reading if self.last else None
         rate = self.rate_per_min()
         eta = None
-        if r is not None and rate and rate > 0 and r.gate > r.current and r.source == "ocr":
-            eta = (r.gate - r.current) / rate * 60.0
+        if r is not None and rate and rate > 0 and r.gate > r.current:
+            eta = (r.gate - r.current) / rate * 60.0          # same units as the rate (Range or bar fraction)
         gained = None
         if r is not None and self.first is not None and r.source == "ocr" == self.first.reading.source:
             # The bar shows total Range (it keeps rising past each gate), so the
@@ -304,7 +352,9 @@ class RangeMonitor(FeatureModule):
             "source": r.source if r else "",
             "text": r.text if r else "",
             "gained": gained,
-            "rate_per_min": rate,
+            "rate_per_min": rate if (r is None or r.gate > 1) else None,
+            "fraction_per_min": (rate / r.gate) if (rate is not None and r is not None and r.gate > 0) else None,
+            "estimated": bool(r is not None and r.source == "bar"),
             "eta_s": eta,
             "quiet_s": (t - self.last_change_t) if self.last_change_t is not None else None,
             "stall_threshold_s": self.stall_threshold(),
@@ -315,5 +365,8 @@ class RangeMonitor(FeatureModule):
         if self.last is None:
             return "waiting for the Range bar"
         r = self.last.reading
-        return f"Range {format_range(r.current)} / {format_range(r.gate)}"
+        if r.source == "bar" and r.gate <= 1:
+            return f"Range bar {r.fraction:.1%} full"
+        approx = "≈ " if r.source == "bar" else ""
+        return f"Range {approx}{format_range(r.current)} / {format_range(r.gate)}"
 

@@ -41,7 +41,7 @@ def write_ico(path: Path, sizes=(16, 24, 32, 48, 64, 128, 256)) -> None:
     header = struct.pack("<HHH", 0, 1, len(sizes))
     offset = 6 + 16 * len(sizes)
     entries = b""
-    for s, blob in zip(sizes, blobs):
+    for s, blob in zip(sizes, blobs, strict=False):
         entries += struct.pack("<BBBBHHII", s % 256, s % 256, 0, 0, 1, 32, len(blob), offset)
         offset += len(blob)
     path.write_bytes(header + entries + b"".join(blobs))
