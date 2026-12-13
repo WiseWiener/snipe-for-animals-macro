@@ -243,3 +243,20 @@ def test_atomic_write_retries_transient_permission_errors(tmp_path, monkeypatch)
     with pytest.raises(PermissionError):
         C._atomic_write(tmp_path / "y.json", "{}")
     assert not [f for f in tmp_path.iterdir() if f.name.startswith(".tmp-")]
+
+
+def test_imported_click_rules_arrive_as_notify(tmp_path):
+    data = {"watchers": {"rules": [{"name": "Buy", "action": "click"}, {"name": "Seen", "action": "sound"}]}}
+    store = ProfileStore(tmp_path / "p")
+    p = store.import_zip(_zip(tmp_path / "c.zip", {"profile.json": json.dumps(data)}), "Shared")
+    assert [r.action for r in p.watchers.rules] == ["notify", "sound"]
+    assert store.last_import_notes == ["Buy"]
+    assert store.load("Shared").watchers.rules[0].action == "notify"
+
+
+def test_calibration_sizes_are_clamped():
+    q = from_dict(Profile, {"watchers": {"rules": [{"template": {"file": "a.png", "calib_width": 1,
+                                                                 "calib_height": 10 ** 9, "calib_scale": 1e-9}}]},
+                            "range": {"calib_width": -5}})
+    t = q.watchers.rules[0].template
+    assert t.calib_height == 16384 and t.calib_scale == 0.25 and q.range.calib_width == 0

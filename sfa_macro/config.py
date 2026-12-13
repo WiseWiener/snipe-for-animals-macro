@@ -112,9 +112,9 @@ class TemplateRef:
     """A calibrated reference image (stored next to the profile)."""
 
     file: str = field(default="", metadata=_bare_filename())   # name inside the profile's templates/
-    calib_width: int = 0               # window content width in *pixels* when captured
-    calib_height: int = 0
-    calib_scale: float = 1.0           # pixels per point at capture time
+    calib_width: int = field(default=0, metadata=_rng(0, 16384))    # window content size in *pixels*
+    calib_height: int = field(default=0, metadata=_rng(0, 16384))
+    calib_scale: float = field(default=1.0, metadata=_rng(0.25, 8.0))   # pixels per point at capture time
     region: Optional[Region] = None    # where it was captured (fractions)
 
     def is_set(self) -> bool:
@@ -162,8 +162,8 @@ class RangeConfig:
 
     enabled: bool = True
     region: Optional[Region] = None            # the bar and its text (window fractions)
-    calib_width: int = 0                       # window size when the region was set
-    calib_height: int = 0
+    calib_width: int = field(default=0, metadata=_rng(0, 16384))   # window size when the region was set
+    calib_height: int = field(default=0, metadata=_rng(0, 16384))
     reader: str = field(default="auto", metadata=_choices("auto", "ocr", "bar"))
     sample_interval_s: float = field(default=2.0, metadata=_rng(0.5, 60.0))
     # The bar fill (fallback reader) is the run of this colour from the left end.
@@ -411,6 +411,7 @@ def _atomic_write(path: Path, text: str) -> None:
 
 class ProfileStore:
     def __init__(self, root: Optional[Path] = None):
+        self.last_import_notes: list[str] = []   # watcher rules whose "click" was turned off on import
         self.root = Path(root) if root else paths.profiles_dir()
         self.root.mkdir(parents=True, exist_ok=True)
 
@@ -533,6 +534,13 @@ class ProfileStore:
             zf.extractall(d, members=wanted)
         p = self.load(target_name)
         p.name = target_name
+        # A shared profile cannot switch clicking on by itself: click rules
+        # arrive as "notify" until the user chooses "click" (and confirms) here.
+        self.last_import_notes = []
+        for rule in p.watchers.rules:
+            if rule.action == "click":
+                rule.action = "notify"
+                self.last_import_notes.append(rule.name)
         self.save(p)
         return p
 

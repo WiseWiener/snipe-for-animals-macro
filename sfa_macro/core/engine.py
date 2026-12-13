@@ -337,8 +337,13 @@ class MacroEngine:
             cur = self.platform.cursor_position()
         except Exception:  # noqa: BLE001
             return
-        prev, self._last_cursor = self._last_cursor, cur
-        if prev is not None and math.hypot(cur[0] - prev[0], cur[1] - prev[1]) > self._profile.safety.mouse_override_px:
+        # Distance from an anchor that only moves when the threshold is crossed,
+        # so slow, small movements add up instead of slipping under it.
+        anchor = self._last_cursor
+        if anchor is None:
+            self._last_cursor = cur
+        elif math.hypot(cur[0] - anchor[0], cur[1] - anchor[1]) > self._profile.safety.mouse_override_px:
+            self._last_cursor = cur
             self._user_active_at = self.clock.now()
 
     def inputs_allowed(self, win: WindowInfo) -> Optional[str]:
@@ -426,8 +431,19 @@ class MacroEngine:
                         log.info("%s wants to click, but %s; waiting.", m.name, why)
                     continue
                 self._skip_logged.clear()
+                # The user has been away from the mouse long enough (checked just
+                # above): wherever the cursor rests now is the new baseline, so
+                # mouse use from before that is not mistaken for an override.
+                self.input.rebaseline_cursor()
             self._acting = m           # cleared on success; read by the InputBlocked handler
-            result = m.act(obs)
+            try:
+                result = m.act(obs)
+            finally:
+                # The app's own clicks move the cursor: that is not the user.
+                try:
+                    self._last_cursor = self.platform.cursor_position()
+                except Exception:  # noqa: BLE001
+                    pass
             self._acting = None
             if result is True:
                 self._consecutive_failures = 0

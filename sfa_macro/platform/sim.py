@@ -60,6 +60,7 @@ class SimOptions:
     restore_at: Optional[float] = None
     hide_bar_at: Optional[float] = None        # e.g. a menu opened over the bar
     show_bar_at: Optional[float] = None
+    chat_text: Optional[str] = None            # a chat line in the top-left corner
     # OCR behaviour
     ocr_available: bool = True
     ocr_garble: float = 0.0                    # probability a reading is garbled
@@ -291,6 +292,8 @@ class SimGame:
                 out.append((self.bar_text(), (x + w * 0.2, y + h * 0.15, w * 0.6, h * 0.7)))
             for i, label in enumerate(("SHOP", "ANIMALS", "INDEX")):
                 out.append((label, (18, H * 0.35 + i * 56 + 12, 80, 22)))
+            if self.o.chat_text:
+                out.append((self.o.chat_text, (12, H * 0.12, 320, 20)))
             if self.popup_visible:
                 px, py, pw, ph = self.popup_rect_pt()
                 out.append(("NEW DUMMY UNLOCKED!", (px + pw * 0.08, py + ph * 0.3, pw * 0.84, ph * 0.4)))
@@ -312,9 +315,12 @@ class SimHotkeyListener(HotkeyListener):
         self._active = False
 
     def start(self, bindings):
+        """Records the bindings (tests call :meth:`press`) but registers nothing
+        system-wide, so it reports False: the window falls back to shortcuts that
+        work while it is focused, and says so."""
         self.bindings = dict(bindings)
-        self._active = True
-        return True
+        self._active = False
+        return False
 
     def stop(self):
         self._active = False

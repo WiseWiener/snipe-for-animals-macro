@@ -84,6 +84,11 @@ class Watchers(FeatureModule):
             return None
         rule, match, frame = self.pending.pop(0)
         ctx = self.ctx
+        if rule.action == "click":
+            # Click first: if it is held back (the user moved the mouse), the
+            # rule's cooldown and hourly allowance are not used up.
+            sx, sy = frame.to_screen_point(*match.center)
+            ctx.input.click_at(sx, sy)
         ctx.stats.inc("watcher_actions")
         now = ctx.clock.now()
         self.last_fire[rule.name] = now
@@ -99,8 +104,6 @@ class Watchers(FeatureModule):
             return True
         if rule.action == "pause":
             raise PauseRequested(f"Watcher '{rule.name}' matched — paused as configured.")
-        sx, sy = frame.to_screen_point(*match.center)
-        ctx.input.click_at(sx, sy)
         end = ctx.clock.now() + 2.5
         while ctx.clock.now() < end:
             ctx.wait(0.25)

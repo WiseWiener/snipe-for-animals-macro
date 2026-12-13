@@ -310,3 +310,88 @@ def test_detection_report(rig):
     assert rep.lines()
     assert rep.range_reading is not None and rep.range_reading.gate == 750
     assert rep.watchers and rep.watchers[0][0] == "New dummy" and rep.watchers[0][2] > 0.85
+
+
+# ------------------------------------------------------------- audit regressions
+def _monitor(r):
+    return [m for m in r.engine.modules if m.name == "Training Monitor"][0]
+
+
+def _feed(m, items):
+    from sfa_macro.vision.rangebar import parse_range_text
+    for t, text in items:
+        m._accept(t, parse_range_text(text))
+
+
+def test_one_high_misread_does_not_lock_the_monitor(rig):
+    r = rig()
+    m = _monitor(r)
+    m.reset()
+    _feed(m, [(0, "DINO 2.51M / 10M"), (2, "DINO 2.52M / 10M"), (4, "DINO 251M / 10M")])
+    assert m.last.reading.current == pytest.approx(2.52e6)            # the lost decimal point is held back
+    _feed(m, [(6 + 2 * i, f"DINO {2.53 + i / 100:.2f}M / 10M") for i in range(10)])
+    assert m.last.reading.current == pytest.approx(2.62e6)
+    assert m.notified_gates == set() and r.engine.stats.get("gates") == 0
+    m.reset()
+    _feed(m, [(0, "351/750"), (2, "353/750"), (4, "851/750"), (6, "355/750"), (8, "357/750")])
+    assert m.last.reading.current == 357 and m.notified_gates == set()
+
+
+def test_one_misread_gate_is_not_a_new_area(rig):
+    r = rig()
+    m = _monitor(r)
+    m.reset()
+    _feed(m, [(0, "351/750"), (2, "352/7500"), (4, "353/750")])
+    assert r.engine.stats.get("gates") == 0 and m.last.reading.gate == 750
+    _feed(m, [(6, "749/750"), (8, "751/3K")])         # a real gate: Range reached the old one
+    assert r.engine.stats.get("gates") == 1 and m.last.reading.gate == 3000
+
+
+def test_a_wrong_accepted_value_is_corrected_by_two_agreeing_readings(rig):
+    r = rig()
+    m = _monitor(r)
+    m.reset()
+    _feed(m, [(0, "351/750"), (2, "451/750")])        # plausible-looking misread 3 → 4 got in
+    _feed(m, [(4, "355/750"), (6, "357/750")])
+    assert m.last.reading.current == 357
+
+
+def test_covered_bar_in_bar_mode_is_not_a_new_area(rig):
+    r = rig(ocr_available=False, calibrate=False, start_range=660, hide_bar_at=10, stop_training_at=10,
+            show_bar_at=80)
+    frame = r.platform.capture(r.platform.window())
+    cal.apply_range_calibration(r.profile, cal.manual_range_region(r.platform, r.profile, frame,
+                                                                    Region(*r.game.o.bar_rect)))
+    r.profile.range.fill_color = _sample_fill(r)
+    r.run(9.5)
+    assert range_info(r)["fraction"] >= 0.85
+    r.run(90)
+    assert r.engine.stats.get("gates") == 0                       # hidden ≠ emptied
+    assert "not visible" in titles(r).lower()
+    r.stop()
+
+
+def test_stall_alert_not_delayed_by_an_unreadable_stretch(rig):
+    r = rig(hide_bar_at=30, show_bar_at=630, stop_training_at=700)
+    r.run(1000, until=lambda x: x.engine.stats.get("stalls") >= 1)
+    assert r.engine.stats.get("stalls") == 1
+    assert r.sim_elapsed <= 700 + r.profile.range.stall_after_s * 2.5, r.sim_elapsed
+    r.stop()
+
+
+def test_earlier_mouse_use_does_not_cancel_a_later_click(rig):
+    r = rig(popup_at=30)
+    _popup_rule(r, "click")
+    r.run(4)
+    r.platform.user_moves_mouse(400, 300)                         # once, long before the pop-up
+    r.run(36)
+    assert r.game.popups_closed == 1, r.engine.stats.get("skipped_inputs")
+    assert r.engine.stats.get("skipped_inputs") == 0
+    r.stop()
+
+
+def test_chat_text_is_not_a_disconnect(rig):
+    r = rig(chat_text="Player123: brb reconnecting, got disconnected lol (error code 277)")
+    r.run(40)
+    assert r.engine.stats.get("disconnects") == 0 and r.engine.state == GameState.TRAINING
+    r.stop()

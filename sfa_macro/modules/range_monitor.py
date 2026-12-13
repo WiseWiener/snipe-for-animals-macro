@@ -54,9 +54,10 @@ class RangeMonitor(FeatureModule):
         self.first: Optional[Sample] = None          # first accepted reading this session
         self.last: Optional[Sample] = None           # last accepted reading
         self.last_change_t: Optional[float] = None
-        self.max_gap = 0.0                            # longest normal gap between changes
+        self.gaps: deque[float] = deque(maxlen=30)    # recent normal gaps between changes
         self.changes: deque[Sample] = deque(maxlen=2000)
-        self.unconfirmed: Optional[RangeReading] = None
+        self.candidate: Optional[Sample] = None      # a surprising reading waiting for confirmation
+        self.unreadable_since_change = False         # a gap that spans unreadable time is not "normal"
         self.notified_gates: set[float] = set()
         self.target_notified = False
         self.size_warned = False
@@ -64,7 +65,7 @@ class RangeMonitor(FeatureModule):
         self.extent_samples: deque[tuple[float, float]] = deque(maxlen=7)   # learned while OCR works
         self._last_crop = None
         self.bar_gate: Optional[tuple[float, str]] = None   # (gate, area) last read by OCR
-        self.pending_drop: Optional[float] = None
+        self.pending_drops: list[RangeReading] = []
         self.restart()
 
     def bar_extent(self) -> Optional[tuple[float, float]]:
@@ -117,20 +118,25 @@ class RangeMonitor(FeatureModule):
                 return RangeReading(f * gate, gate, area, f"{f:.1%} of bar", step * gate, "bar")
         return None
 
-    def _plausible(self, r: RangeReading) -> bool:
-        """Is *r* a believable successor of the last accepted reading?"""
-        if self.last is None:
+    def _consistent(self, prev: Sample, r: RangeReading, t: float) -> bool:
+        """Is *r*, read at *t*, a believable successor of the sample *prev*?
+
+        Range never goes down and gates only go up. Range also cannot leap: an
+        increase beyond half the current value plus 20 display steps (plus four
+        times the measured rate for the time elapsed) looks like a misread digit
+        or a lost decimal point. A new gate is believable only once the Range
+        has (nearly) reached the old one."""
+        p = prev.reading
+        if r.source != p.source:
             return True
-        prev = self.last.reading
-        if r.source != prev.source:
+        tol = max(r.step, p.step)
+        rate = self.rate_per_min()
+        limit = p.current * 1.5 + 20 * tol + (4 * rate / 60 * max(0.0, t - prev.t) if rate and rate > 0 else 0)
+        if r.current < p.current - tol or r.current > limit:
+            return False
+        if r.gate == p.gate:
             return True
-        tol = max(r.step, prev.step)
-        if r.gate == prev.gate:
-            if r.current < prev.current - tol:          # Range never goes down
-                return False
-            # A thousand-fold jump within one gate is a misread (e.g. a lost decimal point).
-            return not (prev.current > 0 and r.current > prev.current * 1000)
-        return r.gate > prev.gate                        # gates only move forward
+        return r.gate > p.gate and r.current >= p.gate * 0.97
 
     def _same(self, a: RangeReading, b: RangeReading) -> bool:
         tol = max(a.step, b.step)
@@ -151,6 +157,7 @@ class RangeMonitor(FeatureModule):
             self.recent_ok.append(reading is not None)
             if reading is None:
                 self.ctx.stats.inc("readings_failed")
+                self.unreadable_since_change = True
             else:
                 self.ctx.stats.inc("readings_ok")
                 self._accept(obs.t, reading)
@@ -187,27 +194,38 @@ class RangeMonitor(FeatureModule):
 
     def _accept(self, t: float, r: RangeReading) -> None:
         if self._bar_emptied(r):
-            # Seen twice in a row before it is believed (a menu over the bar must not count).
-            if self.pending_drop is None or abs(self.pending_drop - r.fraction) > 0.1:
-                self.pending_drop = r.fraction
+            # Believed after three readings in a row that agree and do not go
+            # down (a menu over part of the bar must not count as a new area).
+            d = self.pending_drops
+            if d and not (d[-1].fraction - 0.02 <= r.fraction <= d[-1].fraction + 0.1):
+                d.clear()
+            d.append(r)
+            if len(d) < 3:
+                self.unreadable_since_change = True
                 return
-            self.pending_drop = None
+            d.clear()
             old = self.last.reading
             self.bar_gate = None
             r = RangeReading(r.fraction, 1.0, "", r.text, r.step / max(r.gate, 1e-9), "bar")
             self._gate_passed(old, r)
             self.last = None                      # fresh scale: start the series again
             self.first = None
-        self.pending_drop = None
-        if not self._plausible(r):
-            if self.unconfirmed is not None and self._same(self.unconfirmed, r):
-                self.log.info("Range reading %s confirmed twice; accepting it.", r.text)
+            self.candidate = None
+        else:
+            self.pending_drops.clear()
+        if self.last is not None and not self._consistent(self.last, r, t):
+            if self.candidate is not None and self._consistent(self.candidate, r, t):
+                # Two readings agree with each other but not with the old value:
+                # the old value was the misread (or Range really jumped).
+                self.log.info("Range reading %s confirmed by the next reading; accepting it.", r.text)
+                self.candidate = None
             else:
-                self.unconfirmed = r
+                self.candidate = Sample(t, r)
+                self.unreadable_since_change = True
                 self.log.debug("Unexpected Range reading %r (last %r); waiting for confirmation.",
-                               r.text, self.last.reading.text if self.last else None)
+                               r.text, self.last.reading.text)
                 return
-        self.unconfirmed = None
+        self.candidate = None
         self.last_ok_t = t
         rc = self.ctx.profile.range
         if r.source == "ocr":
@@ -228,13 +246,14 @@ class RangeMonitor(FeatureModule):
                           f" ({r.area})" if r.area else "")
             return
         p = prev.reading
-        if r.gate > p.gate or (r.area and p.area and r.area != p.area and r.gate != p.gate):
+        if r.gate > p.gate and r.current >= p.gate * 0.97:
             self._gate_passed(p, r)
         changed = not self._same(p, r)
         self.last = sample
         if changed:
-            if self.last_change_t is not None:
-                self.max_gap = max(self.max_gap, t - self.last_change_t)
+            if self.last_change_t is not None and not self.unreadable_since_change:
+                self.gaps.append(t - self.last_change_t)
+            self.unreadable_since_change = False
             self.last_change_t = t
             self.changes.append(sample)
             if self.stalled:
@@ -277,11 +296,12 @@ class RangeMonitor(FeatureModule):
     # -------------------------------------------------------------- evaluate
     def stall_threshold(self) -> float:
         rc = self.ctx.profile.range
-        if len(self.changes) < 2 and self.max_gap == 0:
-            # No change seen yet: the display may only change every few minutes
+        if not self.gaps:
+            # No normal gap seen yet: the display may only change every few minutes
             # when the Range is large, so wait longer before calling it a stall.
             return rc.stall_after_s * 3
-        return max(rc.stall_after_s, rc.stall_gap_factor * self.max_gap)
+        # Recent gaps only, and never more than ten times the configured minimum.
+        return min(max(rc.stall_after_s, rc.stall_gap_factor * max(self.gaps)), rc.stall_after_s * 10)
 
     def _evaluate(self, t: float) -> GameState:
         rc = self.ctx.profile.range

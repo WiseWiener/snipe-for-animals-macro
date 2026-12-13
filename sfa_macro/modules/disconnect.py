@@ -17,6 +17,9 @@ from ..vision.templates import to_gray
 from .base import FeatureModule, Observation
 
 
+CENTER = (0.25, 0.25, 0.75, 0.75)    # x0, y0, x1, y1 as window fractions
+
+
 class DisconnectWatch(FeatureModule):
     name = "Disconnect Watch"
     priority = 10
@@ -56,8 +59,16 @@ class DisconnectWatch(FeatureModule):
         if obs.t - self.last_check < cfg.check_interval_s:
             return GameState.DISCONNECTED if self.detected else None
         self.last_check = obs.t
-        # Text recognition needs full resolution (the classification frame is shrunk).
-        frame = self.ctx.capture() if self.ctx.platform.supports_ocr else obs.frame
+        # Text recognition needs full resolution (the classification frame is
+        # shrunk). Only the middle of the window is read: Roblox shows its
+        # disconnect box there, while chat (where players may type "reconnect")
+        # sits in a corner.
+        if self.ctx.platform.supports_ocr:
+            w = obs.window
+            x0, y0, x1, y1 = CENTER
+            frame = self.ctx.capture((x0 * w.w, y0 * w.h, (x1 - x0) * w.w, (y1 - y0) * w.h))
+        else:
+            frame = obs.frame
         found, idle = self.detect(frame)
         if found and not self.detected:
             self.detected, self.idle_kick, self.since = True, idle, obs.t

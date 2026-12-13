@@ -203,14 +203,16 @@ def bar_fill_fraction(img: np.ndarray, fill_bgr: Sequence[int], tolerance: float
     """Fraction of the bar covered by the fill, where *img* is exactly the bar
     (its left end at column 0 and its right end at the last column).
 
-    Returns 0.0 when nothing is filled at the left end, ``None`` for an empty image.
+    Returns ``None`` (unreadable) when the fill colour does not start at the
+    bar's left end: the bar is covered, hidden or not there. A truly empty bar
+    reads the same way, which only happens for a moment after a new area.
     """
     if img is None or img.size == 0:
         return None
     w = img.shape[1]
     span = fill_span(img, fill_bgr, tolerance, max_gap_frac)
     if span is None or span[0] > max(1, int(round(w * max_gap_frac))):   # fill always starts at the left
-        return 0.0
+        return None
     return float(min(1.0, (span[1] + 1) / w))
 
 

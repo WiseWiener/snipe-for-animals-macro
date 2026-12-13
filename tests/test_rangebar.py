@@ -66,7 +66,11 @@ def _bar(frac, w=300, h=24, fill=(70, 205, 95), track=(40, 40, 40), text=True):
     return img
 
 
-@pytest.mark.parametrize("frac", [0.0, 0.05, 0.25, 0.47, 0.5, 0.8, 1.0])
+def test_bar_fill_without_any_fill_is_unreadable():
+    assert bar_fill_fraction(_bar(0.0), (70, 205, 95), 45) is None      # covered, hidden or not there
+
+
+@pytest.mark.parametrize("frac", [0.02, 0.05, 0.25, 0.47, 0.5, 0.8, 1.0])
 def test_bar_fill_fraction(frac):
     got = bar_fill_fraction(_bar(frac), (70, 205, 95), 45)
     assert got == pytest.approx(frac, abs=0.02)
@@ -75,7 +79,7 @@ def test_bar_fill_fraction(frac):
 def test_bar_fill_ignores_matching_colour_that_does_not_start_at_the_left():
     img = _bar(0.0, text=False)
     img[:, 200:240] = (70, 205, 95)
-    assert bar_fill_fraction(img, (70, 205, 95), 45) == 0.0
+    assert bar_fill_fraction(img, (70, 205, 95), 45) is None
 
 
 def test_bar_fill_tolerates_lighting_and_compression_noise():

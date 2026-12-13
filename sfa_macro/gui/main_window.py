@@ -1433,7 +1433,11 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Import refused", f"This profile was not imported:\n\n{e}")
                 return
             self._refresh_profiles_list()
-            self.banner.show_message(f"Imported profile “{p.name}”. Load it from the list to use it.", "info")
+            extra = ""
+            if self.store.last_import_notes:
+                extra = (" For safety, these watcher rules were set to “notify” instead of “click”: "
+                         + ", ".join(self.store.last_import_notes) + ".")
+            self.banner.show_message(f"Imported profile “{p.name}”. Load it from the list to use it.{extra}", "info")
 
     def export_profile(self) -> None:
         name = self._selected_profile() or self.profile.name

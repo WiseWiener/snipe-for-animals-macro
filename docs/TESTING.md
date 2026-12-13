@@ -60,7 +60,7 @@ screenshots (last 50) and in-memory histories (fixed-length deques).
 
 ## 3. Automated test suite
 
-`python -m pytest`: **191 tests**, all passing on Windows (CI) and Linux. `ruff` reports no issues.
+`python -m pytest`: **201 tests**, all passing on Windows (CI) and Linux. `ruff` reports no issues.
 
 | File | Covers |
 |---|---|
@@ -79,17 +79,42 @@ clock, so hours of game time take seconds.
 
 ## 4. Audit
 
-The new code was reviewed for correctness and safety before release. Bugs found and fixed, each with a test:
+Before release, I reviewed the code and an independent reviewer checked the game-facing
+modules, the engine, the safety layer, profile import and the startup code. Every
+finding below was fixed and has a regression test.
 
+**Found while testing:**
 - The bar-fill reader read 0% inside an auto-calibrated region, because the region is wider than the bar.
-- The text over the bar cut the fill reading short.
+- The text drawn over the bar cut the fill reading short.
 - After the first fill reading, every later one was rejected, because its scale changed.
 - A template file name such as `C:x.png` (drive-relative on Windows) passed the folder check.
 - A tiny PNG could claim enormous dimensions and be decoded before its size was checked.
 - `35l/750` (OCR misreading 1 as l before the slash) was not parsed.
 - The practice simulator would have overwritten the real game's calibration.
 
-The independent review's findings are listed in the release notes.
+**Found by the independent review:**
+1. One wildly wrong OCR reading (e.g. a lost decimal point, `2.51M` read as `251M`)
+   was accepted, then locked the monitor on it. It also fired a false "gate reached" alert and
+   blocked the real one. Now a reading that does not follow from the last
+   value is only believed once the next reading follows from it.
+2. One misread gate number (`352/7500`) gave a false "New area unlocked". A new gate
+   is now believed only once the Range has reached the old one.
+3. In bar-fill mode, a covered bar read as 0%. That could look like a new area, and
+   "Range bar not visible" never fired. Now a bar without fill counts as unreadable, and an
+   emptied bar must be seen three times in a row.
+4. One long unreadable stretch could delay stall alerts by half an hour. Gaps that span
+   unreadable time no longer count, and the stall threshold is capped at ten times
+   the configured minimum.
+5. Mouse use long before a watcher click cancelled that click and still used up its
+   cooldown. Now the cursor is re-anchored once you have been idle, and the cooldown is
+   used up only by a click that actually happens. Small slow movements now add up
+   towards the "user is using the mouse" threshold.
+6. Imported profiles could carry absurd calibration sizes, a possible multi-gigabyte
+   allocation. They are now clamped. Imported "click" rules arrive as "notify",
+   so a shared profile cannot switch clicking on without your consent.
+7. Disconnect keywords also matched chat text ("brb reconnecting"). Only the middle of
+   the window, where Roblox shows its dialog, is read now.
+8. The simulator claimed its hotkeys were global. It now says they are window-only.
 
 ## 5. Manual checklist for the real game (needs you)
 
