@@ -228,6 +228,63 @@ def run_self_test(report_path: str) -> int:
                 raise RuntimeError(f"OCR read {texts!r}")
             return {"texts": texts, "parsed": [reading.current, reading.gate, reading.area]}
 
+    @check("performance", required=False)
+    def _perf():
+        """Measured costs (nothing estimated): monitoring the simulator in real
+        time, and on Windows the real screen-capture and OCR calls."""
+        import tempfile
+
+        import psutil
+
+        from . import calibration as cal
+        from .clock import RealClock
+        from .config import Profile
+        from .core.engine import MacroEngine
+        from .platform.sim import SimGame, SimOptions, SimPlatform
+        out = {}
+        proc = psutil.Process()
+        clock = RealClock()
+        plat = SimPlatform(SimGame(clock, SimOptions(width_pt=1920, height_pt=1080)))
+        prof = Profile()
+        cal.apply_range_calibration(prof, cal.auto_calibrate_range(plat, prof))
+        eng = MacroEngine(plat, prof, Path(tempfile.mkdtemp()), clock=clock)
+        eng.start()
+        time.sleep(1.0)
+        c0, t0 = proc.cpu_times(), time.perf_counter()
+        time.sleep(8.0)
+        c1, t1 = proc.cpu_times(), time.perf_counter()
+        eng.stop()
+        cpu = (c1.user + c1.system - c0.user - c0.system) / (t1 - t0) * 100
+        out["simulated monitoring, 1080p, default settings: CPU % of one core"] = round(cpu, 1)
+        out["memory (RSS) MB"] = round(proc.memory_info().rss / 2 ** 20, 1)
+        out["readings in that run"] = int(eng.stats.get("readings_ok"))
+        if sys.platform == "win32":
+            import numpy as np
+
+            from .platform.windows import WinPlatform
+            from .vision.rangebar import prepare_for_ocr
+            wp = WinPlatform()
+            api = wp.api
+            vx, vy, vw, vh = api.virtual_screen()
+
+            def timed(fn, n):
+                t = time.perf_counter()
+                for _ in range(n):
+                    fn()
+                return round((time.perf_counter() - t) / n * 1000, 2)
+            out["screen size"] = [vw, vh]
+            out["capture 600x60 region, ms"] = timed(lambda: api.grab_screen(vx, vy, 600, 60), 30)
+            out[f"capture full screen {vw}x{vh}, ms"] = timed(lambda: api.grab_screen(vx, vy, vw, vh), 5)
+            if wp.supports_ocr:
+                bar = np.full((60, 600, 3), (40, 40, 40), np.uint8)
+                bar[:, :280] = (70, 205, 95)
+                import cv2
+                cv2.putText(bar, "SAVANNA 351 / 750", (150, 42), cv2.FONT_HERSHEY_DUPLEX, 0.9, (255, 255, 255), 2)
+                img = prepare_for_ocr(bar)[0]
+                out["Windows OCR on the bar image, ms"] = timed(lambda: wp.ocr(img), 5)
+            wp.close()
+        return out
+
     passed = all(c["ok"] for c in checks if c["required"])
     report = {"app": APP_NAME, "version": __version__, "frozen": bool(getattr(sys, "frozen", False)),
               "executable": sys.executable, "python": sys.version, "os": _pyplatform.platform(),
@@ -254,6 +311,10 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     if args.self_test:
         return run_self_test(args.self_test)
+    if (args.simulate or args.smoke_test) and not os.environ.get(paths.ENV_OVERRIDE):
+        # The simulator keeps its own profiles and logs, so practising never
+        # overwrites the calibration of the real game.
+        os.environ[paths.ENV_OVERRIDE] = str(paths.app_support_dir() / "simulator")
     try:
         faulthandler.enable(open(paths.logs_dir() / "crash.log", "a"))  # noqa: SIM115 - kept open for process life
     except OSError:
@@ -289,7 +350,7 @@ def _run_gui(args) -> int:
     app.setWindowIcon(QIcon(str(resource_path("gui", "icon.png"))))
 
     # One copy at a time: two would fight over the global hotkeys.
-    lock = QLockFile(str(paths.app_support_dir() / "instance.lock"))
+    lock = QLockFile(str(paths.app_support_dir() / "instance.lock"))   # the simulator has its own folder
     lock.setStaleLockTime(0)
     if not args.smoke_test and not lock.tryLock(100):
         QMessageBox.information(None, APP_NAME, f"{APP_NAME} is already running.")

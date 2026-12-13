@@ -694,7 +694,8 @@ class MainWindow(QMainWindow):
         for text, fn in (("Open logs folder", lambda: self._open_path(paths.logs_dir())),
                          ("Export diagnostics…", self.export_diagnostics),
                          ("Delete diagnostic screenshots", self.clear_diagnostics),
-                         ("Run self-test", self.run_self_test)):
+                         ("Run self-test", self.run_self_test),
+                         ("Open practice simulator", self.open_simulator)):
             b = QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
@@ -1485,6 +1486,25 @@ class MainWindow(QMainWindow):
                 f.unlink(missing_ok=True)
                 n += 1
         self.banner.show_message(f"Deleted {n} diagnostic files.", "info")
+
+    def open_simulator(self) -> None:
+        """A second window running on the built-in model of the game, with its own
+        profiles, to try calibration and alerts without Roblox. It sends no input
+        to anything else."""
+        import subprocess
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--simulate"]
+        else:
+            cmd = [sys.executable, "-m", "sfa_macro", "--simulate"]
+        env = dict(os.environ)
+        env.pop(paths.ENV_OVERRIDE, None)
+        try:
+            subprocess.Popen(cmd, env=env, close_fds=True)
+        except OSError as e:
+            self.banner.show_message(f"Could not start the simulator: {e}", "error")
+            return
+        self.banner.show_message("The practice simulator opens in a separate window. It uses its own profiles.",
+                                 "info")
 
     def run_self_test(self) -> None:
         def work():

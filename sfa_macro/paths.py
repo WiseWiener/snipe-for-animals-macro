@@ -11,7 +11,8 @@ from pathlib import Path
 
 from . import APP_NAME
 
-_ENV_OVERRIDE = "SFA_MACRO_HOME"
+ENV_OVERRIDE = "SFA_MACRO_HOME"
+_ENV_OVERRIDE = ENV_OVERRIDE
 
 
 def app_support_dir() -> Path:
