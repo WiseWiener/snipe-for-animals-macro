@@ -1,0 +1,113 @@
+# Testing and QA report
+
+Three kinds of evidence are kept separate here:
+
+| Kind | Where it ran | What it proves |
+|---|---|---|
+| **Real Windows, built exe** | GitHub Actions `windows-latest` (Windows Server 2025, build 26100), every push | The single exe runs alone, its libraries and resources load, and Windows capture, hotkeys and OCR work |
+| **Automated tests** | The same Windows machine, plus Linux during development | The logic: parsing, vision, the state machine, safety rules, profiles, GUI |
+| **Simulator** | Inside the tests and the practice mode | Behaviour against a *model* of the game built from guides and the player's description |
+
+**Nothing has been run against the real Snipe For Animals game yet.** A simulator
+result does not show that the app works with the real game's screen.
+
+## 1. Executable verification (real Windows)
+
+`scripts/verify_exe.ps1`, run by the workflow on each build:
+
+| Step | Result |
+|---|---|
+| The exe is copied **alone** into an empty temporary folder | done |
+| Python is removed from `PATH`, and `PYTHONPATH`/`PYTHONHOME` are cleared | done |
+| The app's AppData folders are deleted first, so first-launch creation is tested | done |
+| `--self-test` exit code 0; the report says it ran frozen (from the exe) | pass |
+| Libraries load (numpy 2.5.5, OpenCV 5.1.0, PySide6 6.12.1, psutil 7.2.2) | pass |
+| Bundled icon loads from the exe's own temporary folder | pass |
+| Data folders `%APPDATA%\Snipe for Animals Macro\profiles` and `%LOCALAPPDATA%\Snipe for Animals Macro\Logs` created | pass |
+| Simulated monitoring produces readings | pass |
+| Emergency stop: engine thread ends 0.5 ms after the call | pass |
+| Windows capture (GDI BitBlt) returns an image | pass |
+| A global hotkey registers (RegisterHotKey) | pass |
+| Windows.Media.Ocr reads a rendered `SAVANNA 351 / 750` and it parses to 351 / 750 | pass |
+| `--smoke-test` exit code 0: the real window opens (1040×700); the icon loads; all 7 pages; auto-calibration and monitoring in the simulator; emergency stop (0.02 s); light and dark themes; statistics table; clean shutdown | pass |
+| Nothing written next to the exe | pass |
+| SHA-256 computed and published (`SHA256.txt`) | done |
+
+The CI machine is not a physical desktop: no GPU, a 1024×768 screen, and no Roblox. The checks
+that need the real game are in §5.
+
+## 2. Measured performance (real Windows, from the exe's self-test)
+
+| Measurement | Value |
+|---|---|
+| Monitoring the simulator at 1080p with default settings: CPU | **1.2 % of one core** |
+| App memory (RSS) during that run | **75.5 MB** |
+| Capture of a 600×60 region (the Range bar) | 18.2 ms |
+| Capture of the full 1024×768 screen | 20.8 ms |
+| Windows OCR on the enlarged bar image | 12.9 ms |
+
+These come from a virtual machine without a GPU, so captures there are probably
+slower than on a desktop PC. The simulator run's CPU figure excludes real screen captures.
+
+With default settings the app does, each second, two window captures (scaled
+down for analysis), plus one bar capture and up to two OCR calls every 2 seconds.
+**Calculated** from the measured times above (not measured as one run), that is
+about 55–70 ms of work per second, roughly 5–7 % of one core on that VM. Raise
+*Check the screen every* (Settings → Capture and performance) to lower it.
+
+Memory stayed flat during the tests. Logs are capped (2 MB × 5 files), as are diagnostic
+screenshots (last 50) and in-memory histories (fixed-length deques).
+
+## 3. Automated test suite
+
+`python -m pytest`: **191 tests**, all passing on Windows (CI) and Linux. `ruff` reports no issues.
+
+| File | Covers |
+|---|---|
+| `test_rangebar.py` | Range text parsing (9 formats, 8 non-readings), display step, OCR line grouping, region expansion, bar fill (7 fill levels, noise and JPEG artefacts, colour not at the left end), extent learning |
+| `test_monitor.py` | Calibration; rate within 10%; gate and new-area alert; target alert once; stall detected and recovered; pause on stall; hidden bar; garbled/failed OCR (no reading goes backwards or ahead); bar-fill reader (tight selection, OCR → bar handover, area change without OCR, no guessing); disconnect (one alert, no click); minimise; close; watchers (hourly cap, click inside window only, waits while the user moves the mouse, needs Roblox in front, pause); emergency stop; detection report |
+| `test_windows_engine.py` | Real `WinPlatform` code over a fake Win32 layer: 1 pixel per point, region capture coordinates, OCR monitoring, bar reader, watcher click with `SendInput` decoding, no click when another app is in front or covers the target, minimised |
+| `test_windows_platform.py` | Win32 structures, absolute coordinate mapping (multi-monitor, negative origins), window discovery (Explorer folder named "Roblox" ignored), elevation detection, PrintWindow fallback, hotkey parsing and registration (all-or-nothing), bare F12 refused |
+| `test_safety.py` | Rate limits, refusal outside the window or when not focused, user override, halt, key release on interruption, release from another thread |
+| `test_config.py` | Round-trip, clamping, invalid types, list fields, unsafe file names (incl. `C:x.png`, streams, `CON`), CRUD, corrupt profile backup, import hardening (traversal, Windows paths, fake/oversized PNGs, bad JSON, zip bombs, file count), atomic writes |
+| `test_gui.py` | Offscreen real window: pages, calibrate/start/emergency stop, theme, profile actions incl. a refused import, identical hotkeys, hotkey press → emergency stop, diagnostics zip contents, Windows-backend window |
+| `test_app.py` | The self-test passes; the smoke test passes and uses its own data folder |
+
+The simulator renders the game scene, Range bar, dummy, pop-up, disconnect dialog
+and loading screen, with options for noise and OCR errors. It runs on a virtual
+clock, so hours of game time take seconds.
+
+## 4. Audit
+
+The new code was reviewed for correctness and safety before release. Bugs found and fixed, each with a test:
+
+- The bar-fill reader read 0% inside an auto-calibrated region, because the region is wider than the bar.
+- The text over the bar cut the fill reading short.
+- After the first fill reading, every later one was rejected, because its scale changed.
+- A template file name such as `C:x.png` (drive-relative on Windows) passed the folder check.
+- A tiny PNG could claim enormous dimensions and be decoded before its size was checked.
+- `35l/750` (OCR misreading 1 as l before the slash) was not parsed.
+- The practice simulator would have overwritten the real game's calibration.
+
+The independent review's findings are listed in the release notes.
+
+## 5. Manual checklist for the real game (needs you)
+
+Start with observation only: no click watchers.
+
+1. Download the exe, check its SHA-256, start it, and allow SmartScreen (More info → Run anyway).
+2. **Dashboard → Status** shows "Roblox: not found". Start Roblox and join Snipe For Animals: it changes to "found (W×H)".
+3. Sit at your practice table. **Calibration → Auto-calibrate** shows the Range you see in the game.
+4. **Sample fill colour…** on the filled part of the bar. **Test detection** reports the same value.
+5. **Start**. Within 30 s the Training Monitor shows your Range; after about a minute, Range per minute appears.
+6. Press **Ctrl+Alt+P** in Roblox: the app pauses; press it again to resume. Press **Ctrl+Alt+X**: it stops.
+7. Press LEAVE in the game. Within about 2–3 minutes "Training seems to have stopped" or "Range bar not visible" appears.
+8. Open the shop or another menu over the bar: "Range bar not visible" appears after 60 s, and the monitor recovers when you close it.
+9. Minimise Roblox: the status shows "Roblox minimized". Restore it: monitoring continues.
+10. Try windowed, maximised and full screen, on each monitor. Re-calibrate if the app asks.
+11. If you are kicked for being idle or disconnected, the app shows one alert and does not click.
+12. Optional: add a **notify** watcher for a pop-up, then (if you choose) a **click** watcher, and check that it
+    only clicks while you leave the mouse alone with Roblox in front.
+
+If anything differs, use **Settings → Export diagnostics…** and share the zip.
+A screenshot of the Range bar would let the defaults be tuned to the real game.

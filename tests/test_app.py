@@ -34,6 +34,9 @@ def test_smoke_test_uses_its_own_data_folder(tmp_path):
     assert p.returncode == 0, p.stderr[-2000:]
     r = json.loads(report.read_text())
     assert r["passed"], [s for s in r["steps"] if not s["ok"]]
-    base = home / "data" / "snipe-for-animals-macro"
+    if sys.platform == "win32":
+        base = home / "appdata" / "Snipe for Animals Macro"
+    else:
+        base = home / "data" / "snipe-for-animals-macro"
     assert (base / "simulator" / "profiles").is_dir()            # the simulator's own profiles
     assert not (base / "profiles").exists()                     # the real profiles were not touched

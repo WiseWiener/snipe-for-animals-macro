@@ -4,7 +4,7 @@
   (``RobloxPlayerBeta.exe``) or exact window title ("Roblox"). The *client*
   rectangle is used, so the title bar and borders never need guessing.
 * Capture: GDI ``BitBlt`` of the game's screen area while nothing covers it
-  (fast enough for the 60 fps meter loop). When another window overlaps the
+  (a few milliseconds per capture). When another window overlaps the
   area, ``PrintWindow(PW_RENDERFULLCONTENT)`` draws just the Roblox window, so
   overlapping windows (including this app during calibration) never pollute the
   image. No permission is needed on Windows.
