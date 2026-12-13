@@ -17,10 +17,10 @@ is in front and you are not using the mouse.
 
 ## Download and run
 
-1. Download **`Snipe for Animals Macro.exe`** from the repository's
-   [Releases](../../releases) page, or from the latest successful
+1. Download **`Snipe for Animals Macro.exe`** from the latest successful
    [Windows build](../../actions/workflows/windows-build.yml) run (artifact
-   *Snipe-for-Animals-Macro-windows*).
+   *Snipe-for-Animals-Macro-windows*; you need to be signed in to GitHub), or from
+   the [Releases](../../releases) page once a release has been published.
 2. Double-click it. No installer, Python or other downloads are needed.
 3. Windows SmartScreen may say *"Windows protected your PC"*, because the exe is
    not code-signed. Click **More info → Run anyway**. You can check the file
