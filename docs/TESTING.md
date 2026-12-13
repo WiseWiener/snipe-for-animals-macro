@@ -33,6 +33,11 @@ result does not show that the app works with the real game's screen.
 | Nothing written next to the exe | pass |
 | SHA-256 computed and published (`SHA256.txt`) | done |
 
+**On the user's own Windows PC (2026-12-13):** the verified exe
+(SHA-256 `F88C8D22…FD432`) was downloaded as `Snipe-for-Animals-Macro-Windows.zip`,
+extracted, and **opened** after the SmartScreen prompt. Nothing beyond the launch has been
+reported yet; the §5 checklist is still open.
+
 The CI machine is not a physical desktop: no GPU, a 1024×768 screen, and no Roblox. The checks
 that need the real game are in §5.
 
