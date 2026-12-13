@@ -1,0 +1,96 @@
+# Builds and verifies "Snipe for Animals Macro.exe" on a real Windows machine.
+#  - tests:   ruff + the full pytest suite on Windows (Python 3.12)
+#  - build:   PyInstaller one-file build, then scripts/verify_exe.ps1 copies the
+#             exe ALONE into an empty folder, hides Python, and runs its built-in
+#             self-test and GUI smoke test. Artifacts: exe, SHA-256, reports,
+#             pip freeze, source zip.
+#  - release: on a "v*" tag, publishes those files as a GitHub release.
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: python -m pip install -r requirements-build.txt ruff
+      - name: Lint
+        run: python -m ruff check .
+      - name: Tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q -p no:cacheprovider
+
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+          New-Item -ItemType Directory -Force dist | Out-Null
+          python -m pip freeze | Set-Content -Encoding utf8 dist\pip-freeze.txt
+      - name: Build single-file executable
+        run: ./scripts/build_exe.ps1
+      - name: Verify executable (alone, in an empty folder, without Python)
+        run: ./scripts/verify_exe.ps1 -Out dist\verify
+      - name: Source archive
+        run: git archive --format zip --prefix snipe-for-animals-macro/ -o dist\Snipe-for-Animals-Macro-Source.zip HEAD
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Snipe-for-Animals-Macro-windows
+          if-no-files-found: warn
+          path: |
+            dist/Snipe for Animals Macro.exe
+            dist/SHA256.txt
+            dist/pip-freeze.txt
+            dist/Snipe-for-Animals-Macro-Source.zip
+            dist/verify/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pyinstaller-warnings
+          if-no-files-found: ignore
+          path: build/Snipe for Animals Macro/warn-Snipe for Animals Macro.txt
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [tests, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Snipe-for-Animals-Macro-windows
+          path: out
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Snipe for Animals Macro $GITHUB_REF_NAME" \
+            --notes "Unsigned Windows build. Windows SmartScreen may warn: More info, then Run anyway. SHA-256 in SHA256.txt; verification reports in the source workflow run." \
+            "Snipe for Animals Macro.exe" SHA256.txt Snipe-for-Animals-Macro-Source.zip

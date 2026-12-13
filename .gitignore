@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+verify/
+*.spec
+packaging/version_info.txt
+.pytest_cache/
+.ruff_cache/

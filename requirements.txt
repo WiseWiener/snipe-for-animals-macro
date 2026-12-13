@@ -1,0 +1,16 @@
+# Runtime dependencies. The released .exe bundles all of these; you only need
+# this file to run from source or to build the .exe yourself.
+numpy>=1.26
+opencv-python-headless>=4.9        # headless: avoids clashing with PySide6's Qt
+PySide6-Essentials>=6.6
+psutil>=5.9
+# Windows' built-in on-device text recognition (Windows.Media.Ocr). Capture,
+# input and hotkeys use only the standard library (ctypes).
+winrt-runtime>=2.0 ; sys_platform == "win32"
+winrt-Windows.Foundation>=2.0 ; sys_platform == "win32"
+winrt-Windows.Foundation.Collections>=2.0 ; sys_platform == "win32"
+winrt-Windows.Globalization>=2.0 ; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging>=2.0 ; sys_platform == "win32"
+winrt-Windows.Media.Ocr>=2.0 ; sys_platform == "win32"
+winrt-Windows.Security.Cryptography>=2.0 ; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=2.0 ; sys_platform == "win32"
